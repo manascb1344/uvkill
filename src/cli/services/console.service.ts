@@ -13,7 +13,12 @@ export class ConsoleService {
     const options: StartParameters = new StartParameters();
 
     argvs.forEach((argv, index) => {
-      if (!this.isArgOption(argv) || !this.isValidOption(argv)) {
+      if (!this.isArgOption(argv)) {
+        return;
+      }
+
+      if (!this.isValidOption(argv)) {
+        options.addUnknownOption(argv);
         return;
       }
       const nextArgv = argvs[index + 1];
@@ -83,7 +88,15 @@ export class ConsoleService {
    *  method convert the second to first.
    */
   private normalizeParams(argvs: string[]): string[] {
-    return argvs.join('=').split('=');
+    return argvs.flatMap((argv) => this.splitOptionAssignment(argv));
+  }
+
+  private splitOptionAssignment(argv: string): string[] {
+    const equalsIndex = argv.indexOf('=');
+    if (!this.isArgOption(argv) || equalsIndex === -1) {
+      return [argv];
+    }
+    return [argv.slice(0, equalsIndex), argv.slice(equalsIndex + 1)];
   }
 
   private isValidShortenParams(

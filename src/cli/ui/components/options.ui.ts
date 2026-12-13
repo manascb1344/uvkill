@@ -3,8 +3,16 @@ import { BaseUi, InteractiveUi } from '../base.ui.js';
 import { IKeyPress } from '../../interfaces/key-press.interface.js';
 import { Subject } from 'rxjs';
 import pc from 'picocolors';
+import path from 'path';
+import { existsSync, statSync } from 'fs';
 import { IConfig } from '../../../cli/interfaces/config.interface.js';
 import { OPTIONS_HINTS_BY_TYPE } from '../../../constants/options.constants.js';
+import {
+  targetName,
+  targetNames,
+  validateTargets,
+} from '../../../core/services/targets/index.js';
+import { compileExclusions } from '../../../core/services/files/exclude-patterns.js';
 
 type OptionType = 'checkbox' | 'dropdown' | 'input';
 
@@ -55,18 +63,23 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
   private initializeOptions(): void {
     this.options = [
       {
-        label: 'Target folder',
-        type: 'input',
-        key: 'targets',
-        value: Array.isArray(this.config.targets)
-          ? this.config.targets.join(',')
-          : '',
+        label: 'Sensitive results',
+        type: 'checkbox',
+        key: 'includeSensitiveResults',
+        value: this.config.includeSensitiveResults,
       },
       {
-        label: 'Cwd',
-        type: 'input',
-        key: 'folderRoot',
-        value: this.config.folderRoot,
+        label: 'Sort by',
+        type: 'dropdown',
+        key: 'sortBy',
+        value: this.config.sortBy,
+        options: ['path', 'size', 'age'],
+      },
+      {
+        label: 'Dry-run',
+        type: 'checkbox',
+        key: 'dryRun',
+        value: this.config.dryRun,
       },
       {
         label: 'Exclude',
@@ -77,13 +90,6 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
           : '',
       },
       {
-        label: 'Sort by',
-        type: 'dropdown',
-        key: 'sortBy',
-        value: this.config.sortBy,
-        options: ['path', 'size', 'last-mod'],
-      },
-      {
         label: 'Size unit',
         type: 'dropdown',
         key: 'sizeUnit',
@@ -91,16 +97,18 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
         options: ['auto', 'mb', 'gb'],
       },
       {
-        label: 'Exclude hidden dirs.',
-        type: 'checkbox',
-        key: 'excludeHiddenDirectories',
-        value: this.config.excludeHiddenDirectories,
+        label: 'Cwd',
+        type: 'input',
+        key: 'folderRoot',
+        value: path.resolve(this.config.folderRoot),
       },
       {
-        label: 'Dry-run mode',
-        type: 'checkbox',
-        key: 'dryRun',
-        value: this.config.dryRun,
+        label: 'Targets',
+        type: 'input',
+        key: 'targets',
+        value: Array.isArray(this.config.targets)
+          ? targetNames(this.config.targets).join(',')
+          : '',
       },
     ];
   }
@@ -124,6 +132,7 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
           [K in keyof IConfig]: IConfig[K] extends boolean ? K : never;
         }[keyof IConfig]
       >;
+
       this.config[key] = !!opt.value;
       this.emitConfigChange(opt.key, opt.value);
       this.render();
@@ -138,7 +147,11 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
       const next = (idx + 1) % opt.options!.length;
       opt.value = opt.options![next] as IConfig[typeof key];
 
-      this.setConfigValue(key, opt.value);
+      if (opt.key === 'sizeUnit') {
+        this.config[key] = opt.value as IConfig['sizeUnit'];
+      } else {
+        this.setConfigValue(opt.key, opt.value);
+      }
 
       this.emitConfigChange(opt.key, opt.value);
       this.render();
@@ -165,15 +178,46 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean);
-        this.config[opt.key] = arrValue;
-        this.emitConfigChange(opt.key, arrValue);
-        opt.value = this.editBuffer;
+        if (opt.key === 'targets') {
+          const targets = arrValue.flatMap((name) => {
+            const existing = this.config.targets.filter(
+              (target) => targetName(target) === name,
+            );
+            return existing.length ? existing : [name];
+          });
+          if (validateTargets(targets, 'targets').isValid) {
+            this.config.targets = targets;
+            this.emitConfigChange('targets', targets);
+            opt.value = this.editBuffer;
+          }
+        } else if (this.isValidExclude(arrValue)) {
+          this.config.exclude = arrValue;
+          this.emitConfigChange('exclude', arrValue);
+          opt.value = this.editBuffer;
+        }
       } else {
+        const key = opt.key as keyof Pick<
+          IConfig,
+          {
+            [K in keyof IConfig]: IConfig[K] extends string ? K : never;
+          }[keyof IConfig]
+        >;
         const newValue: IConfig[typeof opt.key] = this
           .editBuffer as IConfig[typeof opt.key];
-        this.setConfigValue(opt.key, newValue);
-        opt.value = newValue;
-        this.emitConfigChange(opt.key, newValue);
+
+        if (key === 'folderRoot') {
+          const newPath = path.resolve(newValue as string);
+          if (existsSync(newPath) && statSync(newPath).isDirectory()) {
+            this.config[key] = newPath;
+            opt.value = newPath;
+            this.emitConfigChange(opt.key, newPath);
+          }
+          // if not valid, revert visually to old value on render
+        } else {
+          this.setConfigValue(key, newValue as IConfig[typeof key]);
+          opt.value = newValue;
+          this.emitConfigChange(opt.key, newValue);
+        }
       }
       this.isEditing = false;
       this.render();
@@ -188,12 +232,28 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
     }
   }
 
+  private isValidExclude(patterns: string[]): boolean {
+    try {
+      compileExclusions(this.config.folderRoot, patterns);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private emitConfigChange<K extends keyof IConfig>(
     key: K,
     value: IConfig[K],
   ): void {
     const configChange: Partial<IConfig> = { [key]: value } as Partial<IConfig>;
     this.changeConfig$.next(configChange);
+  }
+
+  private setConfigValue<K extends keyof IConfig>(
+    key: K,
+    value: IConfig[K],
+  ): void {
+    this.config[key] = value;
   }
 
   private cancelEdit(): void {
@@ -233,10 +293,15 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
     });
     currentRow++;
 
+    let activeDropdown: {
+      options: string[];
+      yBase: number;
+    } | null = null;
+
     for (let i = 0; i < this.options.length; i++) {
       const opt = this.options[i];
       const isSelected = i === this.selectedIndex;
-      const label = `${opt.label.padEnd(16)}`;
+      const label = `${opt.label.padEnd(18)}`;
 
       let valueText = '';
       if (opt.type === 'checkbox') {
@@ -247,35 +312,77 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
         valueText =
           this.isEditing && isSelected
             ? this.editBuffer + '_'
-            : String(opt.value);
+            : String(opt.value) === ''
+              ? 'none'
+              : String(opt.value);
       }
 
-      const line = `${isSelected ? pc.bgCyan(' ') : ' '} ${label}${valueText}`;
-      this.printAt(isSelected ? pc.cyan(line) : line, {
-        x: 2,
-        y: currentRow++,
+      // Move the options down to prevent the values from overlapping.
+      const LEFT_MARGIN = 2;
+      const terminalWidth = this.terminal.columns;
+      const PREFIX_LENGTH = 20; // Marker (1) + Space (1) + Label (18)
+      const valueStartX = LEFT_MARGIN + PREFIX_LENGTH;
+      const maxContentWidth = Math.max(10, terminalWidth - valueStartX);
+
+      const chunks: string[] = [];
+      if (valueText.length === 0) {
+        chunks.push('');
+      } else {
+        for (let k = 0; k < valueText.length; k += maxContentWidth) {
+          chunks.push(valueText.substring(k, k + maxContentWidth));
+        }
+      }
+
+      chunks.forEach((chunk, index) => {
+        let chunkText = chunk;
+        if (
+          opt.type === 'input' &&
+          String(opt.value) === '' &&
+          chunk === 'none'
+        ) {
+          chunkText = pc.gray(chunk);
+        }
+
+        const line =
+          index === 0
+            ? `${isSelected ? pc.bgCyan(' ') : ' '} ${label}${chunkText}`
+            : `${' '.repeat(PREFIX_LENGTH)}${chunkText}`;
+
+        this.printAt(isSelected ? pc.cyan(line) : line, {
+          x: LEFT_MARGIN,
+          y: currentRow++,
+        });
       });
 
-      // If selected and dropdown, show options
+      // If selected and dropdown, queue for rendering
       if (opt.type === 'dropdown' && isSelected) {
-        const dropdownOptions = opt.options || [];
-        const optionsNumber = dropdownOptions.length;
-        const maxLength =
-          dropdownOptions.length > 0
-            ? Math.max(...dropdownOptions.map((o) => o.length))
-            : 0;
-        for (let i = 0; i < optionsNumber; i++) {
-          const option = dropdownOptions[i];
-          const paddedOption = option.padEnd(maxLength, ' ');
-          const optionEntryText =
-            option === opt.value
-              ? pc.bgCyan(pc.black(` ${paddedOption} `))
-              : pc.bgBlack(pc.white(` ${paddedOption} `));
-          this.printAt(optionEntryText, {
-            x: 34,
-            y: currentRow - Math.round(optionsNumber / 2) + i,
-          });
-        }
+        activeDropdown = {
+          options: opt.options || [],
+          yBase: currentRow,
+        };
+      }
+    }
+
+    if (activeDropdown) {
+      const dropdownOptions = activeDropdown.options;
+      const optionsNumber = dropdownOptions.length;
+      const maxLength =
+        dropdownOptions.length > 0
+          ? Math.max(...dropdownOptions.map((o) => o.length))
+          : 0;
+      const activeOpt = this.options[this.selectedIndex];
+
+      for (let i = 0; i < optionsNumber; i++) {
+        const option = dropdownOptions[i];
+        const paddedOption = option.padEnd(maxLength, ' ');
+        const optionEntryText =
+          option === activeOpt.value
+            ? pc.bgCyan(pc.black(` ${paddedOption} `))
+            : pc.bgBlack(pc.white(` ${paddedOption} `));
+        this.printAt(optionEntryText, {
+          x: 28,
+          y: activeDropdown.yBase - Math.round(optionsNumber / 2) + i,
+        });
       }
     }
   }
@@ -296,18 +403,6 @@ export class OptionsUi extends BaseUi implements InteractiveUi {
       x: 15,
       y: MARGINS.ROW_RESULTS_START,
     });
-  }
-
-  /**
-   * Type-safe setter for config values that ensures type safety
-   * @param key - The config key to set
-   * @param value - The value to set (must match the expected type for the key)
-   */
-  private setConfigValue<K extends keyof IConfig>(
-    key: K,
-    value: IConfig[K],
-  ): void {
-    this.config[key] = value;
   }
 
   clear(): void {

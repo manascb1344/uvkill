@@ -1,31 +1,43 @@
-import { Dir, Dirent } from 'fs';
-import { lstat, opendir, readdir } from 'fs/promises';
-import { existsSync } from 'fs';
+import { constants, Stats } from 'fs';
+import { access, lstat, readdir } from 'fs/promises';
 import EventEmitter from 'events';
-import { WorkerMessage, WorkerScanOptions } from './files.worker.service.js';
+import {
+  WorkerMessage,
+  WorkerScanRequest,
+  WorkerSizeResult,
+} from './files.worker.service.js';
 import { join } from 'path';
 import { MessagePort, parentPort } from 'node:worker_threads';
-import { EVENTS, MAX_PROCS } from '../../../constants/workers.constants.js';
+import {
+  EVENTS,
+  MAX_SIZE_PROCS,
+} from '../../../constants/workers.constants.js';
+import { ScanWalker } from './scan-walker.js';
+import { SharedScan } from './shared-scan.js';
 
 enum ETaskOperation {
-  'explore',
-  'getFolderSize',
-  'getFolderSizeChild',
+  getSize,
+  getSizeChild,
+}
+
+interface SizeCollector {
+  rootPath: string;
+  total: number;
+  pending: number;
+  error?: string;
+  onComplete: (total: number, error?: string) => void;
 }
 
 interface Task {
   operation: ETaskOperation;
   path: string;
-  sizeCollector?: {
-    total: number;
-    pending: number;
-    onComplete: (total: number) => void;
-  };
+  sizeRequestId?: number;
+  sizeCollector?: SizeCollector;
 }
 
 (() => {
   let id = 0;
-  let fileWalker: FileWalker;
+  let sizeCalculator: SizeCalculator;
   let tunnel: MessagePort;
 
   if (parentPort === null) {
@@ -36,9 +48,9 @@ interface Task {
     if (message?.type === EVENTS.startup) {
       id = message.value.id;
       tunnel = message.value.channel;
-      fileWalker = new FileWalker();
+      sizeCalculator = new SizeCalculator();
       initTunnelListeners();
-      initFileWalkerListeners();
+      initSizeCalculatorListeners();
       notifyWorkerReady();
     }
   });
@@ -52,88 +64,61 @@ interface Task {
 
   function initTunnelListeners(): void {
     tunnel.on('message', (message: WorkerMessage) => {
-      if (message?.type === EVENTS.exploreConfig) {
-        fileWalker.setSearchConfig(message.value);
+      if (message?.type === EVENTS.startScan) {
+        void startScan(message.value);
       }
 
-      if (message?.type === EVENTS.explore) {
-        fileWalker.enqueueTask(message.value.path, ETaskOperation.explore);
-      }
-
-      if (message?.type === EVENTS.getFolderSize) {
-        fileWalker.enqueueTask(
-          message.value.path,
-          ETaskOperation.getFolderSize,
+      if (message?.type === EVENTS.getSize) {
+        sizeCalculator.enqueueTask(
+          {
+            operation: ETaskOperation.getSize,
+            path: message.value.path,
+            sizeRequestId: message.value.id,
+          },
           true,
         );
       }
-
-      if (message?.type === EVENTS.stop) {
-        fileWalker.stop();
-      }
     });
   }
 
-  function initFileWalkerListeners(): void {
-    fileWalker.events.on('newResult', ({ results }) => {
+  async function startScan({
+    scanId,
+    buffer,
+    options,
+  }: WorkerScanRequest): Promise<void> {
+    const scan = new SharedScan(buffer);
+    const walker = new ScanWalker(scan, options, (results) =>
       tunnel.postMessage({
         type: EVENTS.scanResult,
-        value: { results, workerId: id, pending: fileWalker.pendingJobs },
+        value: { results, scanId },
+      }),
+    );
+    await walker.run();
+    if (scan.isFinished()) {
+      tunnel.postMessage({ type: EVENTS.scanFinished, value: { scanId } });
+    }
+  }
+
+  function initSizeCalculatorListeners(): void {
+    sizeCalculator.events.on('sizeResult', (result: WorkerSizeResult) => {
+      tunnel.postMessage({
+        type: EVENTS.GetSizeResult,
+        value: {
+          results: result,
+          workerId: id,
+        },
       });
     });
-
-    fileWalker.events.on(
-      'folderSizeResult',
-      (result: { path: string; size: number }) => {
-        tunnel.postMessage({
-          type: EVENTS.GetSizeResult,
-          value: {
-            results: result,
-            workerId: id,
-            pending: fileWalker.pendingJobs,
-          },
-        });
-      },
-    );
   }
 })();
 
-class FileWalker {
+class SizeCalculator {
   readonly events = new EventEmitter();
-  private searchConfig: WorkerScanOptions = {
-    rootPath: '',
-    targets: [''],
-    exclude: [],
-  };
-
-  private readonly taskQueue: Task[] = [];
+  private taskQueue: Task[] = [];
   private completedTasks = 0;
   private procs = 0;
-  private shouldStop = false;
 
-  setSearchConfig(params: WorkerScanOptions): void {
-    this.searchConfig = params;
-  }
-
-  stop(): void {
-    this.shouldStop = true;
-  }
-
-  enqueueTask(
-    path: string,
-    operation: ETaskOperation,
-    priorize: boolean = false,
-    sizeCollector?: Task['sizeCollector'],
-  ): void {
-    if (this.shouldStop) {
-      return;
-    }
-
-    const task: Task = { path, operation };
-    if (sizeCollector) {
-      task.sizeCollector = sizeCollector;
-    }
-
+  enqueueTask(task: Task, priorize: boolean = false): void {
     if (priorize) {
       this.taskQueue.unshift(task);
     } else {
@@ -143,49 +128,46 @@ class FileWalker {
     this.processQueue();
   }
 
-  private async run(path: string): Promise<void> {
+  private async runGetSize(
+    path: string,
+    sizeRequestId?: number,
+  ): Promise<void> {
     this.updateProcs(1);
+    const emitResult = (size: number, error?: string): void => {
+      this.events.emit('sizeResult', {
+        id: sizeRequestId,
+        path,
+        size,
+        error,
+      });
+    };
 
     try {
-      const dir = await opendir(path);
-      await this.analizeDir(path, dir);
-    } catch {
+      const stats = await lstat(path);
+      if (!stats.isDirectory()) {
+        emitResult(this.getDiskUsage(stats));
+        return;
+      }
+      await access(path, constants.R_OK | constants.X_OK);
+
+      this.enqueueTask({
+        operation: ETaskOperation.getSizeChild,
+        path,
+        sizeCollector: {
+          rootPath: path,
+          total: 0,
+          pending: 1,
+          onComplete: emitResult,
+        },
+      });
+    } catch (error) {
+      emitResult(0, (error as Error).message);
+    } finally {
       this.completeTask();
     }
   }
 
-  private async analizeDir(path: string, dir: Dir): Promise<void> {
-    const results = [];
-    let entry: Dirent | null = null;
-    while ((entry = await dir.read().catch(() => null)) != null) {
-      this.newDirEntry(path, entry, results);
-    }
-
-    this.events.emit('newResult', { results });
-    await dir.close();
-    this.completeTask();
-
-    if (this.taskQueue.length === 0 && this.procs === 0) {
-      this.completeAll();
-    }
-  }
-
-  private async runGetFolderSize(path: string): Promise<void> {
-    this.updateProcs(1);
-
-    const collector = {
-      total: 0,
-      pending: 1,
-      onComplete: (finalSize: number) => {
-        this.events.emit('folderSizeResult', { path, size: finalSize });
-      },
-    };
-
-    this.enqueueTask(path, ETaskOperation.getFolderSizeChild, false, collector);
-    this.completeTask();
-  }
-
-  private async runGetFolderSizeChild(
+  private async runGetSizeChild(
     path: string,
     collector: Task['sizeCollector'],
   ): Promise<void> {
@@ -202,118 +184,56 @@ class FileWalker {
       let currentLevelSize = 0;
       const directoriesToProcess: string[] = [];
 
-      await Promise.all(
-        entries.map(async (entry) => {
-          const fullPath = join(path, entry.name);
-          try {
-            if (entry.isSymbolicLink()) {
-              return;
+      for (let i = 0; i < entries.length; i += 100) {
+        const chunk = entries.slice(i, i + 100);
+        await Promise.all(
+          chunk.map(async (entry) => {
+            const fullPath = join(path, entry.name);
+            try {
+              if (entry.isSymbolicLink()) {
+                return;
+              }
+
+              if (entry.isDirectory()) {
+                currentLevelSize += 4096; // General directory size
+                directoriesToProcess.push(fullPath);
+              } else {
+                const stats = await lstat(fullPath);
+                currentLevelSize += this.getDiskUsage(stats);
+              }
+            } catch {
+              // Ignore permissions errors.
             }
-
-            const stats = await lstat(fullPath);
-            const size =
-              typeof stats.blocks === 'number'
-                ? stats.blocks * 512
-                : stats.size;
-
-            currentLevelSize += size;
-
-            if (stats.isDirectory()) {
-              directoriesToProcess.push(fullPath);
-            }
-          } catch {
-            // Ignore permissions errors.
-          }
-        }),
-      );
+          }),
+        );
+      }
 
       collector.total += currentLevelSize;
       collector.pending += directoriesToProcess.length;
 
       for (const dirPath of directoriesToProcess) {
-        this.enqueueTask(
-          dirPath,
-          ETaskOperation.getFolderSizeChild,
-          false,
-          collector,
-        );
+        this.enqueueTask({
+          operation: ETaskOperation.getSizeChild,
+          path: dirPath,
+          sizeCollector: collector,
+        });
       }
-    } catch {
-      // Ignore permissions errors.
+    } catch (error) {
+      if (path === collector.rootPath) {
+        collector.error = (error as Error).message;
+      }
     } finally {
       collector.pending -= 1;
+      this.completeTask();
 
       if (collector.pending === 0) {
-        collector.onComplete(collector.total);
+        collector.onComplete(collector.total, collector.error);
       }
-
-      this.completeTask();
     }
   }
 
-  private newDirEntry(
-    path: string,
-    entry: Dirent,
-    results: { path: string; isTarget: boolean }[],
-  ): void {
-    const subpath = join(path, entry.name);
-    const shouldSkip = !entry.isDirectory() || this.isExcluded(subpath);
-    if (shouldSkip) {
-      return;
-    }
-
-    // Enhanced Python virtual environment detection
-    const isTarget = this.isPythonVirtualEnv(subpath, entry.name);
-
-    results.push({
-      path: subpath,
-      isTarget: isTarget,
-    });
-  }
-
-  private isExcluded(path: string): boolean {
-    if (this.searchConfig.exclude == null) {
-      return false;
-    }
-    return this.searchConfig.exclude.some((ex) => path.includes(ex));
-  }
-
-  private isTargetFolder(path: string): boolean {
-    return this.searchConfig.targets.includes(path);
-  }
-
-  private isPythonVirtualEnv(dirPath: string, dirName: string): boolean {
-    // Check if directory name matches common virtual environment names
-    if (!this.searchConfig.targets.includes(dirName)) {
-      return false;
-    }
-
-    try {
-      // Check for pyvenv.cfg file (primary indicator)
-      const pyvenvPath = join(dirPath, 'pyvenv.cfg');
-      if (existsSync(pyvenvPath)) {
-        return true;
-      }
-
-      // Check for activate script (backup indicator)
-      const activateUnix = join(dirPath, 'bin', 'activate');
-      const activateWin = join(dirPath, 'Scripts', 'activate.bat');
-      if (existsSync(activateUnix) || existsSync(activateWin)) {
-        return true;
-      }
-
-      // Check for Python interpreter
-      const pythonUnix = join(dirPath, 'bin', 'python');
-      const pythonWin = join(dirPath, 'Scripts', 'python.exe');
-      if (existsSync(pythonUnix) || existsSync(pythonWin)) {
-        return true;
-      }
-    } catch {
-      // If we can't access the directory, assume it's not a virtual env
-      return false;
-    }
-
-    return false;
+  private getDiskUsage(stats: Stats): number {
+    return typeof stats.blocks === 'number' ? stats.blocks * 512 : stats.size;
   }
 
   private completeTask(): void {
@@ -327,45 +247,43 @@ class FileWalker {
   }
 
   private processQueue(): void {
-    while (
-      this.procs < MAX_PROCS &&
-      this.taskQueue.length > 0 &&
-      !this.shouldStop
-    ) {
+    while (this.procs < MAX_SIZE_PROCS && this.taskQueue.length > 0) {
       const task = this.taskQueue.shift();
       if (!task?.path) {
         continue;
       }
 
       switch (task.operation) {
-        case ETaskOperation.explore:
-          this.run(task.path).catch(() => {
+        case ETaskOperation.getSize:
+          this.runGetSize(task.path, task.sizeRequestId).catch(() => {
+            // If runGetSize fails, we need to emit a size of 0
+            // Otherwise the stream will hang forever
+            this.events.emit('sizeResult', {
+              id: task.sizeRequestId,
+              path: task.path,
+              size: 0,
+            });
+          });
+          break;
+        case ETaskOperation.getSizeChild:
+          this.runGetSizeChild(task.path, task.sizeCollector).catch(() => {
+            // Ensure we always decrement the collector even on errors
+            if (task.sizeCollector == null) {
+              // This shouldn't happen, but if it does, we can't recover properly
+              // The best we can do is not crash
+              return;
+            }
+
+            task.sizeCollector.pending -= 1;
+            if (task.sizeCollector.pending === 0) {
+              task.sizeCollector.onComplete(task.sizeCollector.total);
+            }
+
             this.completeTask();
           });
           break;
-        case ETaskOperation.getFolderSize:
-          this.runGetFolderSize(task.path).catch(() => {});
-          break;
-        case ETaskOperation.getFolderSizeChild:
-          this.runGetFolderSizeChild(task.path, task.sizeCollector).catch(
-            () => {
-              if (task.sizeCollector == null) {
-                return;
-              }
-
-              task.sizeCollector.pending -= 1;
-              if (task.sizeCollector.pending === 0) {
-                task.sizeCollector.onComplete(task.sizeCollector.total);
-              }
-            },
-          );
-          break;
       }
     }
-  }
-
-  private completeAll(): void {
-    // Any future action.
   }
 
   /*  get stats(): WorkerStats {
@@ -375,8 +293,4 @@ class FileWalker {
       procs: this.procs,
     };
   } */
-
-  get pendingJobs(): number {
-    return this.taskQueue.length;
-  }
 }

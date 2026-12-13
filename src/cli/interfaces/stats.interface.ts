@@ -1,12 +1,19 @@
-import { ScanFoundFolder } from '../../core/interfaces/index.js';
+import { FormattedSize } from '../../utils/unit-conversions.js';
+import { ScanResult } from '../../core/interfaces/index.js';
 
-export interface CliScanFoundFolder extends ScanFoundFolder {
+export interface CliScanFoundTarget extends ScanResult {
   size: number;
   modificationTime: number;
   status: 'live' | 'deleting' | 'error-deleting' | 'deleted';
 }
 
+export interface IResultTypeCount {
+  type: string;
+  count: number;
+}
+
 export interface IStats {
-  spaceReleased: string;
-  totalSpace: string;
+  spaceReleased: FormattedSize;
+  totalSpace: FormattedSize;
+  resultsTypesCount: IResultTypeCount[];
 }

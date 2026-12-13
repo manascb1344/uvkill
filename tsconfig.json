@@ -6,6 +6,7 @@
     "target": "ESNext",
     "moduleResolution": "node",
     "declaration": true,
+    "stripInternal": true,
     "rootDir": "./src/",
     "outDir": "./lib/",
     "strict": true,
@@ -16,11 +17,9 @@
     "strictPropertyInitialization": false,
     "resolveJsonModule": true,
     "allowSyntheticDefaultImports": true,
-    "baseUrl": ".",
     "skipLibCheck": true,
-    "paths": {
-      "@core/*": ["src/core/*"]
-    }
+    "ignoreDeprecations": "6.0",
+    "types": ["node"]
   },
   "include": ["src"],
   "exclude": ["node_modules", "__tests__"]

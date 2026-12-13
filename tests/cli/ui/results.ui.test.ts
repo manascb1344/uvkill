@@ -1,7 +1,7 @@
 import { ConsoleService } from '../../../src/cli/services/index.js';
 import { ResultsService } from '../../../src/cli/services/results.service.js';
 import { jest } from '@jest/globals';
-import { CliScanFoundFolder } from '../../../src/cli/interfaces/stats.interface.js';
+import { CliScanFoundTarget } from '../../../src/cli/interfaces/stats.interface.js';
 
 const stdoutWriteMock = jest.fn() as unknown;
 
@@ -26,6 +26,7 @@ class ResultsUi extends ResultsUiConstructor {}
 
 describe('ResultsUi', () => {
   let resultsUi: ResultsUi;
+  const ANSI_REGEX = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
 
   const resultsServiceMock: ResultsService = {
     results: [],
@@ -46,33 +47,34 @@ describe('ResultsUi', () => {
   });
 
   describe('render', () => {
-    it('should render results', () => {
-      resultsServiceMock.results = [
+    it('should render age in days with the day suffix', () => {
+      const now = Date.now();
+
+      const cellText = resultsUi['getAgeCellText'](
         {
           path: 'path/folder/1',
           size: 1,
           status: 'live',
-        },
-        {
-          path: 'path/folder/2',
-          size: 1,
-          status: 'live',
-        },
-      ] as CliScanFoundFolder[];
-
-      resultsUi.render();
-
-      // With stringContaining we can ignore the terminal color codes.
-      expect(stdoutWriteMock).toHaveBeenCalledWith(
-        expect.stringContaining('path/folder/1'),
+          modificationTime: now - 12 * 86400 * 1000,
+        } as CliScanFoundTarget,
+        false,
       );
-      expect(stdoutWriteMock).toHaveBeenCalledWith(
-        expect.stringContaining('path/folder/2'),
-      );
+
+      expect(cellText.replace(ANSI_REGEX, '')).toBe(' 12d');
     });
 
-    // eslint-disable-next-line quotes
-    it("should't render results if it is not visible", () => {
+    it('should reduce the visible gap before the size value', () => {
+      const cellText = resultsUi['getSizeCellText']({
+        path: 'path/folder/1',
+        size: 4.48,
+        status: 'live',
+        modificationTime: 1,
+      } as CliScanFoundTarget);
+
+      expect(cellText).toBe(' 4.48 GB ');
+    });
+
+    it('should render only the results that fit the terminal', () => {
       const populateResults = () => {
         for (let i = 0; i < 100; i++) {
           resultsServiceMock.results.push({
@@ -81,7 +83,7 @@ describe('ResultsUi', () => {
             status: 'live',
             isDangerous: false,
             modificationTime: -1,
-          } as CliScanFoundFolder);
+          } as CliScanFoundTarget);
         }
       };
 
@@ -99,192 +101,87 @@ describe('ResultsUi', () => {
   });
 
   describe('selection mode', () => {
-    let folders: CliScanFoundFolder[];
+    const KEY_SEQUENCES: Record<string, string> = {
+      space: ' ',
+      down: '\u001b[B',
+      enter: '\r',
+    };
+
+    let mockResults: CliScanFoundTarget[];
+
+    const press = (name: string): void => {
+      resultsUi.onKeyInput({
+        name,
+        sequence: KEY_SEQUENCES[name] ?? name,
+        meta: false,
+        ctrl: false,
+        shift: false,
+      });
+    };
 
     beforeEach(() => {
-      folders = [
-        { path: 'folder/1', size: 1, status: 'live' } as CliScanFoundFolder,
-        { path: 'folder/2', size: 1, status: 'live' } as CliScanFoundFolder,
-        { path: 'folder/3', size: 1, status: 'live' } as CliScanFoundFolder,
+      mockResults = [
+        { path: 'folder/1', size: 1, status: 'live' } as CliScanFoundTarget,
+        { path: 'folder/2', size: 1, status: 'live' } as CliScanFoundTarget,
+        { path: 'folder/3', size: 1, status: 'live' } as CliScanFoundTarget,
       ];
 
-      resultsServiceMock.results = folders;
-      resultsUi = new ResultsUi(resultsServiceMock, consoleServiceMock);
-    });
-
-    it('should toggle select mode on and off with "t"', () => {
-      expect(resultsUi['selectMode']).toBe(false);
-
-      resultsUi.onKeyInput({
-        name: 't',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 't',
-      });
-      expect(resultsUi['selectMode']).toBe(true);
-
-      resultsUi.onKeyInput({
-        name: 't',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 't',
-      });
-      expect(resultsUi['selectMode']).toBe(false);
-      expect(resultsUi['selectedFolders'].size).toBe(0);
+      resultsServiceMock.results = mockResults;
     });
 
     it('should select and unselect folder with space', () => {
-      resultsUi.onKeyInput({
-        name: 't',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 't',
-      }); // enable select mode
+      press('t');
 
-      resultsUi.onKeyInput({
-        name: 'space',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: ' ',
-      });
-      expect(resultsUi['selectedFolders'].has('folder/1')).toBe(true);
+      press('space');
+      expect(resultsUi['selectedResults'].has('folder/1')).toBe(true);
 
-      resultsUi.onKeyInput({
-        name: 'space',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: ' ',
-      });
-      expect(resultsUi['selectedFolders'].has('folder/1')).toBe(false);
+      press('space');
+      expect(resultsUi['selectedResults'].has('folder/1')).toBe(false);
     });
 
     it('should start and end range selection with "v"', () => {
-      resultsUi.onKeyInput({
-        name: 't',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 't',
-      }); // select mode on
+      press('t');
 
-      resultsUi.onKeyInput({
-        name: 'v',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 'v',
-      }); // start range
+      press('v');
       expect(resultsUi['isRangeSelectionMode']).toBe(true);
       expect(resultsUi['rangeSelectionStart']).toBe(0);
 
-      resultsUi.onKeyInput({
-        name: 'down',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: '\u001b[B',
-      }); // move to folder/2
-      expect(resultsUi['selectedFolders'].has('folder/1')).toBe(true);
-      expect(resultsUi['selectedFolders'].has('folder/2')).toBe(true);
+      press('down');
+      expect(resultsUi['selectedResults'].has('folder/1')).toBe(true);
+      expect(resultsUi['selectedResults'].has('folder/2')).toBe(true);
 
-      resultsUi.onKeyInput({
-        name: 'v',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 'v',
-      }); // end range
+      press('v');
       expect(resultsUi['isRangeSelectionMode']).toBe(false);
       expect(resultsUi['rangeSelectionStart']).toBe(null);
     });
 
-    it('should delete all selected folders on enter', () => {
+    it('should delete all selected results on enter', () => {
       const spy = jest.spyOn(resultsUi['delete$'], 'next');
 
-      resultsUi.onKeyInput({
-        name: 't',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 't',
-      }); // selection mode
-      resultsUi.onKeyInput({
-        name: 'space',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: ' ',
-      }); // select folder/1
-      resultsUi.onKeyInput({
-        name: 'down',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: '\u001b[B',
-      });
-      resultsUi.onKeyInput({
-        name: 'space',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: ' ',
-      }); // select folder/2
-
-      resultsUi.onKeyInput({
-        name: 'enter',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: '\r',
-      });
+      press('t');
+      press('space');
+      press('down');
+      press('space');
+      press('enter');
 
       expect(spy).toHaveBeenCalledTimes(2);
-      expect(spy).toHaveBeenCalledWith(folders[0]);
-      expect(spy).toHaveBeenCalledWith(folders[1]);
+      expect(spy).toHaveBeenCalledWith(mockResults[0]);
+      expect(spy).toHaveBeenCalledWith(mockResults[1]);
 
-      expect(resultsUi['selectedFolders'].size).toBe(0);
+      expect(resultsUi['selectedResults'].size).toBe(0);
     });
 
     it('should clear range selection when toggling mode off', () => {
-      resultsUi.onKeyInput({
-        name: 't',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 't',
-      }); // selection mode on
-      resultsUi.onKeyInput({
-        name: 'v',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 'v',
-      }); // start range
-      resultsUi.onKeyInput({
-        name: 'down',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: '\u001b[B',
-      }); // move and apply range
+      press('t');
+      press('v');
+      press('down');
 
-      expect(resultsUi['selectedFolders'].size).toBe(2);
+      expect(resultsUi['selectedResults'].size).toBe(2);
       expect(resultsUi['isRangeSelectionMode']).toBe(true);
 
-      resultsUi.onKeyInput({
-        name: 't',
-        meta: false,
-        ctrl: false,
-        shift: false,
-        sequence: 't',
-      }); // toggle mode off
+      press('t');
       expect(resultsUi['selectMode']).toBe(false);
-      expect(resultsUi['selectedFolders'].size).toBe(0);
+      expect(resultsUi['selectedResults'].size).toBe(0);
       expect(resultsUi['rangeSelectionStart']).toBe(null);
     });
   });

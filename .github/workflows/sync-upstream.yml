@@ -1,18 +1,9 @@
 name: Sync with Upstream NPKill
 
 on:
-  # Run daily at 2 AM UTC
   schedule:
     - cron: '0 2 * * *'
-
-  # Allow manual trigger
   workflow_dispatch:
-    inputs:
-      force_sync:
-        description: 'Force sync even if there are conflicts'
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
@@ -23,129 +14,115 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout UVKill
         uses: actions/checkout@v4
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
 
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Add upstream remote
-        run: |
-          git remote add upstream https://github.com/voidcosmos/npkill.git || true
-          git remote -v
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
 
       - name: Fetch upstream changes
         run: |
-          git fetch upstream
-          git fetch origin
+          git remote add upstream https://github.com/voidcosmos/npkill.git
+          git fetch --no-tags upstream main
 
-      - name: Check for new commits
-        id: check_commits
+      - name: Prepare adapted sync branch
+        id: prepare
+        shell: bash
         run: |
-          # Get the latest commit hash from upstream main
-          UPSTREAM_LATEST=$(git rev-parse upstream/main)
-          echo "upstream_latest=$UPSTREAM_LATEST" >> $GITHUB_OUTPUT
+          set -euo pipefail
 
-          # Check if we already have this commit
-          if git merge-base --is-ancestor $UPSTREAM_LATEST HEAD; then
-            echo "has_new_commits=false" >> $GITHUB_OUTPUT
-            echo "✅ Already up to date with upstream"
-          else
-            echo "has_new_commits=true" >> $GITHUB_OUTPUT
-            echo "🔄 New commits found in upstream"
-            
-            # Show new commits
-            echo "New commits from upstream:"
-            git log --oneline HEAD..upstream/main
+          BASELINE=$(node -p "require('./.github/upstream-npkill.json').commit")
+          UPSTREAM=$(git rev-parse FETCH_HEAD)
+
+          if [ "$BASELINE" = "$UPSTREAM" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "UVKill is already synced with NPKill at $UPSTREAM."
+            exit 0
           fi
 
-      - name: Create sync branch
-        if: steps.check_commits.outputs.has_new_commits == 'true'
-        run: |
-          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-          BRANCH_NAME="sync/upstream-$TIMESTAMP"
-          echo "SYNC_BRANCH=$BRANCH_NAME" >> $GITHUB_ENV
-          git checkout -b $BRANCH_NAME
+          if ! git merge-base --is-ancestor "$BASELINE" "$UPSTREAM"; then
+            echo "::error::Stored NPKill baseline is not an ancestor of upstream/main."
+            exit 1
+          fi
 
-      - name: Get latest upstream code
-        if: steps.check_commits.outputs.has_new_commits == 'true'
-        run: |
-          # Simply copy the latest upstream code to our branch
-          git reset --hard upstream/main
-          echo "✅ Updated branch with latest upstream code"
+          git diff --binary "$BASELINE" "$UPSTREAM" -- \
+            src tests scripts package.json tsconfig.json eslint.config.mjs \
+            jest.config.ts stryker.conf.js > "$RUNNER_TEMP/upstream.patch"
 
-      - name: Push sync branch
-        if: steps.check_commits.outputs.has_new_commits == 'true'
-        run: |
-          git push origin $SYNC_BRANCH
+          if [ ! -s "$RUNNER_TEMP/upstream.patch" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream source changes require porting."
+            exit 0
+          fi
 
-      - name: Create PR with upstream changes
-        if: steps.check_commits.outputs.has_new_commits == 'true'
+          BRANCH="sync/upstream-$(date -u +%Y%m%d-%H%M%S)"
+          git switch -c "$BRANCH"
+
+          if ! git apply --3way --index "$RUNNER_TEMP/upstream.patch"; then
+            echo "::error::Upstream changes conflict with UVKill adaptations. Resolve the conflicts in a manual sync PR."
+            exit 1
+          fi
+
+          npm install --package-lock-only --ignore-scripts
+
+          UPSTREAM_COMMIT="$UPSTREAM" node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const path = '.github/upstream-npkill.json';
+          const tracking = JSON.parse(readFileSync(path, 'utf8'));
+          tracking.commit = process.env.UPSTREAM_COMMIT;
+          writeFileSync(path, `${JSON.stringify(tracking, null, 2)}\n`);
+          NODE
+
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "upstream_commit=$UPSTREAM" >> "$GITHUB_OUTPUT"
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+      - name: Validate adapted changes
+        if: steps.prepare.outputs.has_changes == 'true'
         run: |
-          # Create PR using GitHub API via curl with PAT
-          curl -X POST \
-            -H "Authorization: token ${{ secrets.UVKILL_SYNC_PAT }}" \
-            -H "Accept: application/vnd.github.v3+json" \
-            https://api.github.com/repos/manascb1344/uvkill/pulls \
-            -d @- << EOF
-          {
-            "title": "🔄 Sync with upstream NPKill",
-            "head": "${{ env.SYNC_BRANCH }}",
-            "base": "main",
-            "body": "## 🔄 Upstream Sync\n\nThis PR brings the latest changes from the upstream NPKill repository.\n\n**Upstream commit:** \`${{ steps.check_commits.outputs.upstream_latest }}\`\n**Sync timestamp:** $(date)\n\n### Changes included:\n$(git log --oneline HEAD~10..HEAD | head -10)\n\n### Review checklist:\n- [ ] Review all changes for compatibility with UVKill\n- [ ] Test that Python virtual environment detection still works\n- [ ] Verify that UVKill-specific modifications are preserved\n- [ ] Update version number if needed\n- [ ] Test the build and functionality\n\nAuto-generated by GitHub Actions 🤖"
-          }
+          npm ci --ignore-scripts
+          npm run typecheck
+          npm test
+          npm run check:package
+
+      - name: Commit and push adapted changes
+        if: steps.prepare.outputs.has_changes == 'true'
+        env:
+          BRANCH: ${{ steps.prepare.outputs.branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add src tests scripts package.json package-lock.json tsconfig.json \
+            eslint.config.mjs jest.config.ts stryker.conf.js \
+            .github/upstream-npkill.json
+          git commit -m "chore: sync adapted changes from npkill"
+          git push origin "$BRANCH"
+
+      - name: Open draft sync pull request
+        if: steps.prepare.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.UVKILL_SYNC_PAT }}
+          BRANCH: ${{ steps.prepare.outputs.branch }}
+          UPSTREAM_COMMIT: ${{ steps.prepare.outputs.upstream_commit }}
+        run: |
+          gh pr create \
+            --draft \
+            --base main \
+            --head "$BRANCH" \
+            --title "Sync adapted changes from NPKill" \
+            --body "$(cat <<EOF
+          ## Upstream sync
+
+          This draft PR applies upstream changes since the recorded baseline while keeping UVKill's Python profile and package identity.
+
+          **Upstream commit:** \`$UPSTREAM_COMMIT\`
+
+          Review the source diff for Python/uv/pip compatibility, update Python-specific tests and documentation where needed, then run the test suite. Sync branches intentionally exclude upstream GitHub Actions workflows; this avoids overwriting UVKill automation and does not require workflow-write credentials.
+
+          If upstream changes conflict with UVKill-specific code, the sync job stops rather than replacing those adaptations.
           EOF
-
-          echo "✅ PR created successfully!"
-
-      - name: Cleanup merged/closed PR branches
-        run: |
-          echo "🧹 Checking for branches with merged or closed PRs..."
-
-          # Get all remote branches except main and HEAD
-          git branch -r --format='%(refname:short)' | grep -v 'origin/HEAD' | grep -v 'origin/main' | grep -v '^origin$' | sed 's/origin\///' | while read -r branch; do
-            echo "Checking branch: $branch"
-            
-            # Check if PR exists for this branch
-            PR_INFO=$(gh pr list --state all --json number,headRefName,state,mergedAt --jq ".[] | select(.headRefName == \"$branch\")" 2>/dev/null || echo 'null')
-            
-            if [ "$PR_INFO" != "null" ] && [ "$PR_INFO" != "" ]; then
-              PR_STATE=$(echo "$PR_INFO" | jq -r '.state // "unknown"')
-              PR_MERGED_AT=$(echo "$PR_INFO" | jq -r '.mergedAt // null')
-              PR_NUMBER=$(echo "$PR_INFO" | jq -r '.number // "unknown"')
-              
-              echo "  PR #$PR_NUMBER: $PR_STATE"
-              
-              # Delete branch if PR is merged or closed
-              if [ "$PR_STATE" = "MERGED" ] || [ "$PR_STATE" = "CLOSED" ]; then
-                echo "  🗑️  Deleting branch '$branch' (PR #$PR_NUMBER is $PR_STATE)"
-                
-                # Delete remote branch
-                git push origin --delete "$branch" 2>/dev/null || echo "    ⚠️  Failed to delete remote branch '$branch'"
-                
-                # Delete local branch if it exists
-                git branch -D "$branch" 2>/dev/null || echo "    ℹ️  Local branch '$branch' doesn't exist"
-                
-                echo "  ✅ Cleaned up branch '$branch'"
-              else
-                echo "  ℹ️  Keeping branch '$branch' (PR #$PR_NUMBER is $PR_STATE)"
-              fi
-            else
-              echo "  ℹ️  No PR found for branch '$branch' - keeping it"
-            fi
-          done
-
-          echo "✅ Branch cleanup completed"
-
-      - name: Cleanup on failure
-        if: failure()
-        run: |
-          # Clean up any partial state
-          git reset --hard HEAD
-          git checkout main
-          echo "🧹 Cleaned up failed sync attempt"
+          )"

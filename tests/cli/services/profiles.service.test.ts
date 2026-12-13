@@ -1,5 +1,11 @@
-import { ProfilesService } from '../../../src/cli/services/profiles.service.js';
-import { DEFAULT_PROFILES } from '../../../src/constants/profiles.constants.js';
+import { ProfilesService } from '../../../src/core/services/profiles.service.js';
+import { DEFAULT_PROFILES } from '../../../src/core/constants/profiles.constants.js';
+import { Profile } from '../../../src/core/interfaces/profile.interface.js';
+import { validateTargets } from '../../../src/core/services/targets/index.js';
+import {
+  cargoTarget,
+  mavenTarget,
+} from '../../api/support/recognition-contract.js';
 
 describe('ProfilesService', () => {
   let profilesService: ProfilesService;
@@ -8,160 +14,94 @@ describe('ProfilesService', () => {
     profilesService = new ProfilesService();
   });
 
-  describe('getAvailableProfilesToPrint', () => {
-    it('should return a formatted string with all available profiles', () => {
-      const result = profilesService.getAvailableProfilesToPrint();
+  describe('setUserDefinedProfiles', () => {
+    it('should override previous user-defined profiles', () => {
+      const firstProfiles: Record<string, Profile> = {
+        first: { description: 'First', targets: ['first'] },
+      };
+      const secondProfiles: Record<string, Profile> = {
+        second: { description: 'Second', targets: ['second'] },
+      };
 
-      expect(result).toBeTruthy();
-      expect(typeof result).toBe('string');
+      profilesService.setUserDefinedProfiles(firstProfiles);
+      profilesService.setUserDefinedProfiles(secondProfiles);
+      const result = profilesService.getProfiles('user');
 
-      DEFAULT_PROFILES.forEach((profile) => {
-        expect(result).toContain(profile.name);
-        expect(result).toContain(profile.description);
-      });
-    });
-
-    it('should mark the specified profile as default', () => {
-      const defaultProfile = 'python';
-      const result =
-        profilesService.getAvailableProfilesToPrint(defaultProfile);
-
-      expect(result).toContain('python');
-      expect(result).toContain('(default)');
-    });
-
-    it('should mark "node" as default when specified', () => {
-      const result = profilesService.getAvailableProfilesToPrint('node');
-
-      expect(result).toContain('node');
-
-      const nodeSection = result
-        .split('\n')
-        .find((line) => line.includes('node'));
-      expect(nodeSection).toContain('(default)');
-    });
-
-    it('should not mark any profile as default when no default is specified', () => {
-      const result = profilesService.getAvailableProfilesToPrint();
-
-      expect(result).not.toContain('(default)');
-    });
-
-    it('should include profile targets in the output', () => {
-      const result = profilesService.getAvailableProfilesToPrint();
-
-      expect(result).toContain('node_modules');
-      expect(result).toContain('__pycache__');
-    });
-
-    it('should return empty string when no profiles exist', () => {
-      const originalProfiles = [...DEFAULT_PROFILES];
-      DEFAULT_PROFILES.length = 0;
-
-      const result = profilesService.getAvailableProfilesToPrint();
-
-      expect(result).toBe('');
-
-      DEFAULT_PROFILES.push(...originalProfiles);
+      expect(result).toEqual(secondProfiles);
+      expect(result['first']).toBeUndefined();
+      expect(result['second']).toBeDefined();
     });
   });
 
-  describe('getBadProfiles', () => {
-    it('should return empty array when all profiles are valid', () => {
-      const validProfiles = ['node', 'python', 'java'];
-      const result = profilesService.getBadProfiles(validProfiles);
+  describe('getProfiles', () => {
+    it('should return base profiles when filterType is "base"', () => {
+      const result = profilesService.getProfiles('base');
 
-      expect(result).toEqual([]);
+      expect(result).toEqual(DEFAULT_PROFILES);
+      expect(result['node']).toBeDefined();
+      expect(result['python']).toBeDefined();
     });
 
+    it('should return base and user profiles when filterType is "all", with user profiles overriding base ones', () => {
+      profilesService.setUserDefinedProfiles({
+        custom: {
+          description: 'Custom profile',
+          targets: ['custom_modules'],
+        },
+        node: {
+          description: 'Custom Node profile',
+          targets: ['custom_node_modules'],
+        },
+      });
+
+      const result = profilesService.getProfiles('all');
+
+      expect(result['python']).toBeDefined();
+      expect(result['custom']).toBeDefined();
+      expect(result['node'].description).toBe('Custom Node profile');
+      expect(result['node'].targets).toEqual(['custom_node_modules']);
+    });
+  });
+
+  describe('getInvalidProfileNames', () => {
     it('should return array with invalid profile names', () => {
       const profiles = ['node', 'invalid-profile', 'python', 'nonexistent'];
-      const result = profilesService.getBadProfiles(profiles);
+      const result = profilesService.getInvalidProfileNames(profiles);
 
       expect(result).toEqual(['invalid-profile', 'nonexistent']);
     });
 
-    it('should return all profiles when none are valid', () => {
-      const invalidProfiles = ['fake1', 'fake2', 'fake3'];
-      const result = profilesService.getBadProfiles(invalidProfiles);
+    it('should recognize user-defined profiles as valid', () => {
+      const userProfiles: Record<string, Profile> = {
+        custom: {
+          description: 'Custom profile',
+          targets: ['custom_modules'],
+        },
+      };
 
-      expect(result).toEqual(invalidProfiles);
-    });
-
-    it('should return empty array for empty input', () => {
-      const result = profilesService.getBadProfiles([]);
+      profilesService.setUserDefinedProfiles(userProfiles);
+      const result = profilesService.getInvalidProfileNames(['node', 'custom']);
 
       expect(result).toEqual([]);
-    });
-
-    it('should be case-sensitive', () => {
-      const profiles = ['Node', 'PYTHON', 'node'];
-      const result = profilesService.getBadProfiles(profiles);
-
-      expect(result).toEqual(['Node', 'PYTHON']);
-    });
-
-    it('should handle profiles with special characters', () => {
-      const profiles = ['node', 'python!', 'java@'];
-      const result = profilesService.getBadProfiles(profiles);
-
-      expect(result).toEqual(['python!', 'java@']);
     });
   });
 
   describe('getTargetsFromProfiles', () => {
-    it('should return targets for a single profile', () => {
-      const result = profilesService.getTargetsFromProfiles(['node']);
-
-      expect(result).toBeInstanceOf(Array);
-      expect(result.length).toBeGreaterThan(0);
-      expect(result).toContain('node_modules');
-      expect(result).toContain('.npm');
-    });
-
     it('should return targets for multiple profiles', () => {
       const result = profilesService.getTargetsFromProfiles(['node', 'python']);
 
-      expect(result).toBeInstanceOf(Array);
-      expect(result.length).toBeGreaterThan(0);
-
-      expect(result).toContain('node_modules');
-
-      expect(result).toContain('__pycache__');
-      expect(result).toContain('.pytest_cache');
-    });
-
-    it('should remove duplicate targets from multiple profiles', () => {
-      const result = profilesService.getTargetsFromProfiles(['node', 'python']);
-
-      const uniqueTargets = [...new Set(result)];
-      expect(result.length).toBe(uniqueTargets.length);
-    });
-
-    it('should return empty array for invalid profile names', () => {
-      const result = profilesService.getTargetsFromProfiles([
-        'invalid-profile',
-      ]);
-
-      expect(result).toEqual([]);
-    });
-
-    it('should return empty array for empty input', () => {
-      const result = profilesService.getTargetsFromProfiles([]);
-
-      expect(result).toEqual([]);
-    });
-
-    it('should skip invalid profiles and return targets from valid ones', () => {
-      const result = profilesService.getTargetsFromProfiles([
-        'node',
-        'invalid-profile',
-        'python',
-      ]);
-
-      expect(result.length).toBeGreaterThan(0);
       expect(result).toContain('node_modules');
       expect(result).toContain('__pycache__');
+    });
+
+    it('should reject mixed selections instead of returning partial targets', () => {
+      expect(() =>
+        profilesService.getTargetsFromProfiles([
+          'node',
+          'invalid-profile',
+          'python',
+        ]),
+      ).toThrow('invalid-profile');
     });
 
     it('should handle the "all" profile correctly', () => {
@@ -187,115 +127,60 @@ describe('ProfilesService', () => {
       expect(result.length).toBe(uniqueTargets.length);
     });
 
-    it('should return targets in a consistent order for the same input', () => {
-      const result1 = profilesService.getTargetsFromProfiles([
-        'node',
-        'python',
-      ]);
-      const result2 = profilesService.getTargetsFromProfiles([
-        'node',
-        'python',
-      ]);
+    it('should allow user profiles to override base profiles in target resolution', () => {
+      const userProfiles: Record<string, Profile> = {
+        node: {
+          description: 'Custom Node',
+          targets: ['my_custom_modules'],
+        },
+      };
 
-      expect(result1).toEqual(result2);
+      profilesService.setUserDefinedProfiles(userProfiles);
+      const targets = profilesService.getTargetsFromProfiles(['node']);
+
+      expect(targets).toEqual(['my_custom_modules']);
+      expect(targets).not.toContain('node_modules');
     });
 
-    it('should handle profile names with different order', () => {
-      const result1 = profilesService.getTargetsFromProfiles([
-        'node',
-        'python',
-      ]);
-      const result2 = profilesService.getTargetsFromProfiles([
-        'python',
-        'node',
-      ]);
+    it('keeps every rule that shares a name', () => {
+      profilesService.setUserDefinedProfiles({
+        cargo: { description: 'Cargo', targets: [cargoTarget] },
+        maven: { description: 'Maven', targets: [mavenTarget] },
+      });
 
-      expect(result1.sort()).toEqual(result2.sort());
+      expect(
+        profilesService.getTargetsFromProfiles(['cargo', 'maven']),
+      ).toEqual([cargoTarget, mavenTarget]);
     });
 
-    it('should handle all available profiles', () => {
-      const allProfileNames = DEFAULT_PROFILES.map((p) => p.name).filter(
-        (name) => name !== 'all',
-      );
-      const result = profilesService.getTargetsFromProfiles(allProfileNames);
+    it('applies profile overrides when resolving all', () => {
+      profilesService.setUserDefinedProfiles({
+        node: { description: 'Custom Node', targets: [cargoTarget] },
+      });
 
-      expect(result.length).toBeGreaterThan(0);
+      const targets = profilesService.getTargetsFromProfiles(['all']);
 
-      expect(result).toContain('node_modules');
-      expect(result).toContain('__pycache__');
-    });
-  });
-
-  describe('Integration tests', () => {
-    it('should only return valid targets when mixing valid and invalid profiles', () => {
-      const badProfiles = profilesService.getBadProfiles([
-        'node',
-        'fake-profile',
-        'python',
-      ]);
-      const validProfiles = ['node', 'fake-profile', 'python'].filter(
-        (p) => !badProfiles.includes(p),
-      );
-      const targets = profilesService.getTargetsFromProfiles(validProfiles);
-
-      expect(badProfiles).toEqual(['fake-profile']);
-      expect(targets.length).toBeGreaterThan(0);
-      expect(targets).toContain('node_modules');
-      expect(targets).toContain('__pycache__');
-    });
-
-    it('should handle workflow of listing profiles and getting targets', () => {
-      const profilesList = profilesService.getAvailableProfilesToPrint('node');
-      expect(profilesList).toContain('node');
-      expect(profilesList).toContain('(default)');
-
-      const badProfiles = profilesService.getBadProfiles([
-        'node',
-        'invalid',
-        'python',
-      ]);
-      expect(badProfiles).toEqual(['invalid']);
-
-      const targets = profilesService.getTargetsFromProfiles([
-        'node',
-        'python',
-      ]);
-      expect(targets.length).toBeGreaterThan(0);
+      expect(targets).toContainEqual(cargoTarget);
+      expect(targets).not.toContain('node_modules');
     });
   });
 
-  describe('Edge cases', () => {
-    it('should handle duplicate profile names in input', () => {
-      const result = profilesService.getTargetsFromProfiles([
-        'node',
-        'node',
-        'python',
-        'python',
-      ]);
+  describe('getDefaultProfileName', () => {
+    it('should return "python" as the default profile name', () => {
+      const result = profilesService.getDefaultProfileName();
 
-      const uniqueTargets = [...new Set(result)];
-      expect(result.length).toBe(uniqueTargets.length);
+      expect(result).toBe('python');
     });
+  });
 
-    it('should handle very long profile lists', () => {
-      const allProfiles = DEFAULT_PROFILES.map((p) => p.name);
-      const longList = [...allProfiles, ...allProfiles, ...allProfiles];
-
-      const result = profilesService.getTargetsFromProfiles(longList);
-
-      expect(result).toBeInstanceOf(Array);
-      expect(result.length).toBeGreaterThan(0);
-    });
-
-    it('should return consistent results for multiple calls', () => {
-      const profiles = ['node', 'python', 'java'];
-
-      const result1 = profilesService.getTargetsFromProfiles(profiles);
-      const result2 = profilesService.getTargetsFromProfiles(profiles);
-      const result3 = profilesService.getTargetsFromProfiles(profiles);
-
-      expect(result1).toEqual(result2);
-      expect(result2).toEqual(result3);
-    });
+  describe('default profiles', () => {
+    it.each(Object.entries(DEFAULT_PROFILES))(
+      'ships the %s profile with valid targets',
+      (name, profile) => {
+        expect(validateTargets(profile.targets, name)).toEqual({
+          isValid: true,
+        });
+      },
+    );
   });
 });

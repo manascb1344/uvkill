@@ -7,20 +7,24 @@ import pluginPromise from 'eslint-plugin-promise';
 import eslintConfigPrettier from 'eslint-config-prettier/flat';
 
 export default tseslint.config(
+  {
+    ignores: [
+      '**/node_modules/**',
+      'lib/**',
+      '.test-build/**',
+      'dist/**',
+      'build/**',
+      '**/*.min.js',
+      '.stryker-tmp/**',
+      'src/cli.ts',
+    ],
+  },
   eslint.configs.recommended,
   tseslint.configs.recommended,
   nodePlugin.configs['flat/recommended'],
   pluginPromise.configs['flat/recommended'],
   eslintConfigPrettier,
   {
-    ignores: [
-      'node_modules',
-      'lib',
-      'dist',
-      'build',
-      '**/*.min.js',
-      '/src/index.ts',
-    ],
     rules: {
       quotes: ['error', 'single'],
     },
