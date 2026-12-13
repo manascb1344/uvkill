@@ -1,18 +1,18 @@
 import { BaseUi } from '../../base.ui.js';
 import pc from 'picocolors';
-import { SpinnerService } from '../../../services/spinner.service.js';
 import { interval, Subject, takeUntil } from 'rxjs';
 import { INFO_MSGS } from '../../../../constants/messages.constants.js';
-import {
-  SPINNERS,
-  SPINNER_INTERVAL,
-} from '../../../../constants/spinner.constants.js';
+import { SPINNER_INTERVAL } from '../../../../constants/spinner.constants.js';
 import { UI_POSITIONS } from '../../../../constants/main.constants.js';
-import { ScanStatus } from '@core/interfaces/search-status.model.js';
+import { ScanStatus } from '../../../../core/interfaces/search-status.model.js';
 import {
   BAR_PARTS,
   BAR_WIDTH,
 } from '../../../../constants/status.constants.js';
+import {
+  createPendingLoader,
+  createSearchLoader,
+} from './loaders/status-loaders.js';
 
 export class StatusUi extends BaseUi {
   private text = '';
@@ -21,6 +21,8 @@ export class StatusUi extends BaseUi {
   private showProgressBar = true;
   private pendingTasksPosition = { ...UI_POSITIONS.PENDING_TASKS };
   private searchEnd$ = new Subject();
+  private searchLoader = createSearchLoader();
+  private pendingLoader = createPendingLoader();
   private readonly SEARCH_STATES = {
     stopped: () => this.startingSearch(),
     scanning: () => this.continueSearching(),
@@ -28,17 +30,15 @@ export class StatusUi extends BaseUi {
     finished: () => this.continueFinishing(),
   };
 
-  constructor(
-    private readonly spinnerService: SpinnerService,
-    private readonly searchStatus: ScanStatus,
-  ) {
+  constructor(private readonly searchStatus: ScanStatus) {
     super();
   }
 
   start(): void {
     this.barClosing = false;
     this.showProgressBar = true;
-    this.spinnerService.setSpinner(SPINNERS.W10);
+    this.searchLoader = createSearchLoader();
+    this.pendingLoader = createPendingLoader();
     interval(SPINNER_INTERVAL)
       .pipe(takeUntil(this.searchEnd$))
       .subscribe(() => {
@@ -55,8 +55,12 @@ export class StatusUi extends BaseUi {
     this.text = '';
     this.pendingTasksPosition = { ...UI_POSITIONS.PENDING_TASKS };
     this.searchEnd$.next(true);
+    this.searchEnd$.complete();
     this.searchEnd$ = new Subject();
 
+    if (this.activeAnimation) {
+      clearTimeout(this.activeAnimation);
+    }
     this.clearPendingTasks();
     this.render();
   }
@@ -67,17 +71,26 @@ export class StatusUi extends BaseUi {
 
     this.text = pc.green(INFO_MSGS.SEARCH_COMPLETED) + pc.gray(`${duration}s`);
     this.render();
-    setTimeout(() => this.animateClose(), 2000);
+    if (this.activeAnimation) {
+      clearTimeout(this.activeAnimation);
+    }
+    this.activeAnimation = setTimeout(() => this.animateClose(), 2000);
   }
 
   render(): void {
-    this.printAt(this.text + '      ', UI_POSITIONS.STATUS);
+    this.printAt(this.padToBarWidth(this.text), UI_POSITIONS.STATUS);
 
     if (this.showProgressBar) {
       this.renderProgressBar();
     }
 
     this.renderPendingTasks();
+  }
+
+  private padToBarWidth(text: string): string {
+    // eslint-disable-next-line no-control-regex
+    const visibleLength = text.replace(/\x1b\[[0-9;]*m/g, '').length;
+    return text + ' '.repeat(Math.max(0, BAR_WIDTH - visibleLength));
   }
 
   private renderPendingTasks(): void {
@@ -142,6 +155,10 @@ export class StatusUi extends BaseUi {
     barLenght -= searchBarLenght;
     searchBarLenght -= doneBarLenght;
 
+    barLenght = Math.max(0, barLenght);
+    searchBarLenght = Math.max(0, searchBarLenght);
+    doneBarLenght = Math.max(0, doneBarLenght);
+
     // Debug
     // this.printAt(
     //   `V: ${barSearchMax},T: ${barLenght},C: ${searchBarLenght},D:${doneBarLenght}   `,
@@ -156,6 +173,8 @@ export class StatusUi extends BaseUi {
     this.printProgressBar(progressBar);
   }
 
+  private activeAnimation: NodeJS.Timeout | null = null;
+
   private animateProgressBar(): void {
     if (this.barNormalizedWidth > 1) {
       this.barNormalizedWidth = 1;
@@ -164,7 +183,13 @@ export class StatusUi extends BaseUi {
     this.barNormalizedWidth += 0.05;
 
     this.renderProgressBar();
-    setTimeout(() => this.animateProgressBar(), SPINNER_INTERVAL);
+    if (this.activeAnimation) {
+      clearTimeout(this.activeAnimation);
+    }
+    this.activeAnimation = setTimeout(
+      () => this.animateProgressBar(),
+      SPINNER_INTERVAL,
+    );
   }
 
   private animateClose(): void {
@@ -179,7 +204,13 @@ export class StatusUi extends BaseUi {
     this.barNormalizedWidth -= 0.05;
 
     this.renderProgressBar();
-    setTimeout(() => this.animateClose(), SPINNER_INTERVAL);
+    if (this.activeAnimation) {
+      clearTimeout(this.activeAnimation);
+    }
+    this.activeAnimation = setTimeout(
+      () => this.animateClose(),
+      SPINNER_INTERVAL,
+    );
   }
 
   /** When the progress bar disappears, "pending tasks" will move up one
@@ -214,7 +245,9 @@ export class StatusUi extends BaseUi {
   }
 
   private continueSearching(): void {
-    this.text = INFO_MSGS.SEARCHING + this.spinnerService.nextFrame();
+    this.text =
+      INFO_MSGS.SEARCHING +
+      this.searchLoader.nextFrame(this.searchStatus.resultsFound);
     this.render();
   }
 
@@ -226,7 +259,9 @@ export class StatusUi extends BaseUi {
   }
 
   private continueFinishing(): void {
-    this.text = INFO_MSGS.CALCULATING_STATS + this.spinnerService.nextFrame();
+    this.text =
+      INFO_MSGS.CALCULATING_STATS +
+      this.pendingLoader.nextFrame(this.searchStatus.pendingStatsCalculation);
     this.render();
   }
 }

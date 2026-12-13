@@ -1,276 +1,133 @@
-import { jest } from '@jest/globals';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from '@jest/globals';
 import EventEmitter from 'node:events';
-import { Dir } from 'node:fs';
-import { join, normalize } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
 import { MessageChannel, MessagePort } from 'node:worker_threads';
 
 import { EVENTS } from '../../../../src/constants/workers.constants.js';
-import { ScanOptions } from '../../../../src/core/index.js';
+import {
+  WorkerMessage,
+  WorkerScanOptions,
+} from '../../../../src/core/services/files/index.js';
+import { SharedScan } from '../../../../src/core/services/files/shared-scan.js';
 
 const parentEmitter: EventEmitter = new EventEmitter();
-let tunnelEmitter: MessagePort;
-const tunnelPostMock = jest.fn();
-
-let dirEntriesMock: { name: string; isDirectory: () => void }[] = [];
-const basePath = '/home/user/';
-const target = '.venv';
-
-// const opendirPathMock = jest.fn();
-// const opendirDirMock = jest.fn();
-// class MockDir extends EventEmitter {
-//   private entries: Dirent[];
-
-//   constructor(entries: Dirent[]) {
-//     super();
-//     this.entries = entries;
-//   }
-
-//   read(): Promise<Dirent> {
-//     return new Promise((resolve, reject) => {
-//       if (this.entries.length === 0) {
-//         this.emit('close');
-//         resolve(null);
-//       } else {
-//         resolve(this.entries.shift());
-//       }
-//     });
-//   }
-// }
-
-const mockDir = {
-  read: () => {
-    if (dirEntriesMock.length > 0) {
-      return Promise.resolve(dirEntriesMock.shift());
-    } else {
-      return Promise.resolve(null);
-    }
-  },
-  close: () => {},
-} as unknown as Dir;
-
-jest.unstable_mockModule('fs/promises', () => ({
-  opendir: () => new Promise((resolve) => resolve(mockDir)),
-  lstat: () =>
-    Promise.resolve({
-      blocks: 1,
-      size: 100,
-      isDirectory: () => false,
-      isSymbolicLink: () => false,
-    }),
-  readdir: () => Promise.resolve([]),
-}));
-
-jest.unstable_mockModule('fs', () => ({
-  existsSync: jest.fn().mockImplementation((path: unknown) => {
-    // Mock Python virtual environment detection
-    return (
-      String(path).includes('pyvenv.cfg') ||
-      String(path).includes('bin/activate') ||
-      String(path).includes('bin/python')
-    );
-  }),
-}));
 
 jest.unstable_mockModule('node:worker_threads', () => ({
   parentPort: {
-    postMessage: tunnelPostMock,
+    postMessage: jest.fn(),
     on: (eventName: string, listener: (...args: unknown[]) => void) =>
       parentEmitter.on(eventName, listener),
   },
 }));
 
 describe('FileWorker', () => {
-  const setExploreConfig = (params: ScanOptions) => {
-    tunnelEmitter.postMessage({
-      type: EVENTS.exploreConfig,
-      value: params,
-    });
-  };
+  let root: string;
+  let tunnel: MessagePort;
 
   beforeEach(async () => {
     await import('../../../../src/core/services/files/files.worker.js');
 
     const { port1, port2 } = new MessageChannel();
-    tunnelEmitter = port1;
-
+    tunnel = port1;
     parentEmitter.emit('message', {
       type: EVENTS.startup,
-      value: { channel: port2 },
+      value: { channel: port2, id: 0 },
     });
+    root = mkdtempSync(join(tmpdir(), 'npkill-worker-'));
   });
 
   afterEach(() => {
     jest.resetModules();
-    jest.restoreAllMocks();
     parentEmitter.removeAllListeners();
-    if (tunnelEmitter && typeof tunnelEmitter.close === 'function') {
-      tunnelEmitter.close();
-    }
+    tunnel.close();
+    rmSync(root, { recursive: true, force: true });
   });
 
-  // it('should plant a listener over the passed MessagePort',()=>{})
+  function createTree(paths: string[]): void {
+    paths.forEach((path) => mkdirSync(join(root, path), { recursive: true }));
+  }
 
-  it('should return only sub-directories from given parent', (done) => {
-    setExploreConfig({ targets: [target] });
-    const subDirectories = [
-      { name: 'file1.txt', isDirectory: () => false },
-      { name: 'file2.txt', isDirectory: () => false },
-      { name: 'dir1', isDirectory: () => true },
-      { name: 'file3.txt', isDirectory: () => false },
-      { name: 'dir2', isDirectory: () => true },
-    ];
+  function linkDirectory(target: string, path: string): void {
+    symlinkSync(join(root, target), join(root, path), 'junction');
+  }
 
-    const expectedResult = subDirectories
-      .filter((subdir) => subdir.isDirectory())
-      .map((subdir) => ({
-        path: join(basePath, subdir.name),
-        isTarget: false,
-      }));
+  function scan(
+    options: Omit<WorkerScanOptions, 'rootPath'>,
+    capacity = 1024 * 1024,
+  ): Promise<string[]> {
+    const sharedScan = SharedScan.create(root, capacity);
+    const found: string[] = [];
 
-    dirEntriesMock = [...subDirectories];
-
-    let results: unknown[];
-
-    tunnelEmitter.on('message', (message) => {
-      if (message.type === EVENTS.scanResult) {
-        results = message.value.results;
-
-        done();
-        expect(results).toEqual(expectedResult);
-      }
-    });
-
-    tunnelEmitter.postMessage({
-      type: EVENTS.explore,
-      value: { path: '/home/user/' },
-    });
-  });
-
-  describe('should mark "isTarget" correctly', () => {
-    const sampleTargets = ['.venv', 'venv'];
-
-    sampleTargets.forEach((target) => {
-      it('when target is ' + target, (done) => {
-        setExploreConfig({ targets: [target] });
-        const subDirectories = [
-          { name: 'file1.cs', isDirectory: () => false },
-          { name: '.gitignore', isDirectory: () => false },
-          { name: 'dir1', isDirectory: () => true },
-          { name: target, isDirectory: () => true },
-          { name: 'file3.txt', isDirectory: () => false },
-          { name: 'dir2', isDirectory: () => true },
-        ];
-        dirEntriesMock = [...subDirectories];
-
-        const expectedResult = subDirectories
-          .filter((subdir) => subdir.isDirectory())
-          .map((subdir) => ({
-            path: join(basePath, subdir.name),
-            isTarget: subdir.name === target,
-          }));
-
-        let results: unknown[];
-
-        tunnelEmitter.on('message', (message) => {
-          if (message.type === EVENTS.scanResult) {
-            results = message.value.results;
-
-            expect(results).toEqual(expectedResult);
-            done();
-          }
-        });
-
-        tunnelEmitter.postMessage({
-          type: EVENTS.explore,
-          value: { path: '/home/user/' },
-        });
-      });
-    });
-  });
-
-  describe('should exclude dir', () => {
-    it('when a simple patterns is gived', (done) => {
-      const excluded = ['ignorethis', 'andignorethis'];
-      setExploreConfig({
-        targets: ['.venv'],
-        exclude: excluded,
-      });
-      const subDirectories = [
-        { name: 'file1.cs', isDirectory: () => false },
-        { name: '.gitignore', isDirectory: () => false },
-        { name: 'dir1', isDirectory: () => true },
-        { name: '.venv', isDirectory: () => true },
-        { name: 'ignorethis', isDirectory: () => true },
-        { name: 'andignorethis', isDirectory: () => true },
-        { name: 'dir2', isDirectory: () => true },
-      ];
-      dirEntriesMock = [...subDirectories];
-
-      const expectedResult = subDirectories
-        .filter(
-          (subdir) => subdir.isDirectory() && !excluded.includes(subdir.name),
-        )
-        .map((subdir) => ({
-          path: join(basePath, subdir.name),
-          isTarget: subdir.name === '.venv',
-        }));
-
-      let results: unknown[];
-      tunnelEmitter.on('message', (message) => {
+    return new Promise((resolve) => {
+      tunnel.on('message', (message: WorkerMessage) => {
         if (message.type === EVENTS.scanResult) {
-          results = message.value.results;
-
-          done();
-          expect(results).toEqual(expectedResult);
+          found.push(...message.value.results);
+        }
+        if (message.type === EVENTS.scanFinished) {
+          resolve(found.map((path) => relative(root, path)).sort());
         }
       });
 
-      tunnelEmitter.postMessage({
-        type: EVENTS.explore,
-        value: { path: '/home/user/' },
+      tunnel.postMessage({
+        type: EVENTS.startScan,
+        value: {
+          scanId: 1,
+          buffer: sharedScan.buffer,
+          options: { rootPath: root, ...options },
+        },
       });
     });
+  }
 
-    it('when a part of path is gived', (done) => {
-      const excluded = ['user/ignorethis'];
-      setExploreConfig({
-        targets: ['.venv'],
-        exclude: excluded.map(normalize),
-      });
-      const subDirectories = [
-        { name: 'file1.cs', isDirectory: () => false },
-        { name: '.gitignore', isDirectory: () => false },
-        { name: 'dir1', isDirectory: () => true },
-        { name: '.venv', isDirectory: () => true },
-        { name: 'ignorethis', isDirectory: () => true },
-        { name: 'andNOTignorethis', isDirectory: () => true },
-        { name: 'dir2', isDirectory: () => true },
-      ];
-      dirEntriesMock = [...subDirectories];
+  it('keeps the folders that do not fit in the shared memory', async () => {
+    const projects = ['a', 'b', 'c', 'd'];
+    createTree(projects.map((project) => join(project, 'node_modules')));
+    const roomForOneFolder = 2 * Buffer.byteLength(join(root, 'a'), 'utf16le');
 
-      const expectedResult = subDirectories
-        .filter(
-          (subdir) => subdir.isDirectory() && subdir.name !== 'ignorethis',
-        )
-        .map((subdir) => ({
-          path: join(basePath, subdir.name),
-          isTarget: subdir.name === '.venv',
-        }));
+    const found = await scan({ targets: ['node_modules'] }, roomForOneFolder);
 
-      let results: unknown[];
-      tunnelEmitter.on('message', (message) => {
-        if (message.type === EVENTS.scanResult) {
-          results = message.value.results;
+    expect(found).toEqual(
+      projects.map((project) => join(project, 'node_modules')),
+    );
+  });
 
-          done();
-          expect(results).toEqual(expectedResult);
-        }
-      });
+  it('excludes an exact relative directory path', async () => {
+    createTree(['ignorethis/node_modules', 'other/ignorethis/node_modules']);
 
-      tunnelEmitter.postMessage({
-        type: EVENTS.explore,
-        value: { path: '/home/user/' },
-      });
+    const found = await scan({
+      targets: ['node_modules'],
+      exclude: ['./ignorethis'],
+    });
+
+    expect(found).toEqual([join('other', 'ignorethis', 'node_modules')]);
+  });
+
+  describe('should skip symbolic links', () => {
+    it('does not follow symlinked directories', async () => {
+      createTree(['real/node_modules']);
+      linkDirectory('real', 'linked');
+
+      expect(await scan({ targets: ['node_modules'] })).toEqual([
+        join('real', 'node_modules'),
+      ]);
+    });
+
+    it('does not report symlinked targets, like workspace packages', async () => {
+      createTree(['packages/a/node_modules', 'app']);
+      linkDirectory('packages/a/node_modules', 'app/node_modules');
+
+      expect(await scan({ targets: ['node_modules'] })).toEqual([
+        join('packages', 'a', 'node_modules'),
+      ]);
     });
   });
 });

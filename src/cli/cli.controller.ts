@@ -1,23 +1,22 @@
 import {
   ConsoleService,
-  ProfilesService,
   ResultsService,
   SpinnerService,
-  UpdateService,
 } from './services/index.js';
-import {
-  DEFAULT_CONFIG,
-  DEFAULT_PROFILE,
-  MIN_CLI_COLUMNS_SIZE,
-  UI_POSITIONS,
-} from '../constants/index.js';
+import { DEFAULT_CONFIG, MIN_CLI_COLUMNS_SIZE } from '../constants/index.js';
+import { DEFAULT_PROFILE } from '../core/constants/profiles.constants.js';
 import { ERROR_MSG, INFO_MSGS } from '../constants/messages.constants.js';
-import { IConfig, CliScanFoundFolder, IKeyPress } from './interfaces/index.js';
-import { firstValueFrom, Subject } from 'rxjs';
-import { mergeMap, tap } from 'rxjs/operators';
+import {
+  IConfig,
+  CliScanFoundTarget,
+  DeleteResult,
+  IKeyPress,
+} from './interfaces/index.js';
+import { firstValueFrom, Subject, Subscription } from 'rxjs';
+import { delay, filter, mergeMap, tap } from 'rxjs/operators';
 
 import { COLORS } from '../constants/cli.constants.js';
-import { FOLDER_SORT } from '../constants/sort.result.js';
+import { RESULT_SORT } from '../constants/sort.result.js';
 import {
   StatusUi,
   StatsUi,
@@ -37,22 +36,27 @@ import { UiService } from './services/ui.service.js';
 import _dirname from '../dirname.js';
 import pc from 'picocolors';
 import { homedir } from 'os';
-import path from 'path';
 import openExplorer from 'open-file-explorer';
-import { Npkill } from '../core/index.js';
+import { Npkill, ConfigService, ProfilesService } from '../core/index.js';
 import { LoggerService } from '../core/services/logger.service.js';
 import { ScanStatus } from '../core/interfaces/search-status.model.js';
 import { isSafeToDelete } from '../utils/is-safe-to-delete.js';
+import { targetNames } from '../core/services/targets/index.js';
 import { getFileContent } from '../utils/get-file-content.js';
+import { isOlderThan } from '../utils/is-older-than.js';
 import { ResultDetailsUi } from './ui/components/result-details.ui.js';
 import { ScanService } from './services/scan.service.js';
 import { JsonOutputService } from './services/json-output.service.js';
+import { TextOutputService } from './services/text-output.service.js';
+import { NoUiOutput } from './interfaces/no-ui-output.interface.js';
 
 export class CliController {
   private readonly config: IConfig = DEFAULT_CONFIG;
 
   private searchStart: number;
   private searchDuration: number;
+  private isScreenPrepared = false;
+  private failedDeletions = 0;
 
   private uiHeader: HeaderUi;
   private uiGeneral: GeneralUi;
@@ -71,31 +75,42 @@ export class CliController {
     private readonly resultsService: ResultsService,
     private readonly spinnerService: SpinnerService,
     private readonly consoleService: ConsoleService,
-    private readonly updateService: UpdateService,
     private readonly uiService: UiService,
     private readonly scanService: ScanService,
     private readonly jsonOutputService: JsonOutputService,
     private readonly profilesService: ProfilesService,
+    private readonly configService: ConfigService,
+    private readonly textOutputService: TextOutputService,
   ) {}
 
   init(): void {
     this.logger.info(`UVKill CLI started! v${this.getVersion()}`);
 
+    this.loadConfigFile();
     this.parseArguments();
 
     if (this.config.jsonStream) {
       this.logger.info('JSON stream mode enabled.');
-      this.setupJsonModeSignalHandlers();
+      this.setupNoUiSignalHandlers();
       this.scan();
       return;
     }
 
     if (this.config.jsonSimple) {
       this.logger.info('JSON simple mode enabled.');
-      this.setupJsonModeSignalHandlers();
+      this.setupNoUiSignalHandlers();
       this.scan();
       return;
     }
+
+    if (this.isTextOutput()) {
+      this.logger.info('Delete all without interface (text output).');
+      this.setupNoUiSignalHandlers();
+      this.scan();
+      return;
+    }
+
+    this.checkRequirements();
 
     this.initUi();
     if (this.consoleService.isRunningBuild()) {
@@ -103,12 +118,8 @@ export class CliController {
     }
 
     this.consoleService.startListenKeyEvents();
-    this.checkRequirements();
     this.prepareScreen();
     this.setupEventsListener();
-    if (this.config.checkUpdates) {
-      this.checkVersion();
-    }
 
     if (this.config.deleteAll && !this.config.yes) {
       this.showDeleteAllWarning();
@@ -136,11 +147,15 @@ export class CliController {
   private initUi(): void {
     this.uiHeader = new HeaderUi(this.config);
     this.uiService.add(this.uiHeader);
-    this.uiResults = new ResultsUi(this.resultsService, this.consoleService);
+    this.uiResults = new ResultsUi(
+      this.resultsService,
+      this.consoleService,
+      this.config,
+    );
     this.uiService.add(this.uiResults);
     this.uiStats = new StatsUi(this.config, this.resultsService, this.logger);
     this.uiService.add(this.uiStats);
-    this.uiStatus = new StatusUi(this.spinnerService, this.searchStatus);
+    this.uiStatus = new StatusUi(this.searchStatus);
     this.uiService.add(this.uiStatus);
     this.uiGeneral = new GeneralUi();
     this.uiService.add(this.uiGeneral);
@@ -150,15 +165,22 @@ export class CliController {
     this.uiService.add(this.uiWarning);
 
     // Set Events
-    this.uiResults.delete$.subscribe((folder) => this.deleteFolder(folder));
+    this.uiResults.delete$.subscribe((result) => this.deleteResult(result));
     this.uiResults.showErrors$.subscribe(() => this.showErrorPopup(true));
     this.uiLogs.close$.subscribe(() => this.showErrorPopup(false));
     this.uiResults.openFolder$.subscribe((path) => openExplorer(path));
-    this.uiResults.showDetails$.subscribe((folder) =>
-      this.openResultsDetails(folder),
+    this.uiResults.showDetails$.subscribe((result) =>
+      this.openResultsDetails(result),
     );
     this.uiResults.endNpkill$.subscribe(() => this.quit());
     this.uiResults.goOptions$.subscribe(() => this.openOptions());
+    this.uiResults.search$.subscribe((state) => {
+      if (state === null) {
+        this.uiHeader.setSearch(null);
+      } else {
+        this.uiHeader.setSearch(state.text, state.isInputActive);
+      }
+    });
 
     // Activate the main interactive component
     this.activeComponent = this.uiResults;
@@ -172,6 +194,7 @@ export class CliController {
     this.uiService.add(optionsUi);
     this.activeComponent = optionsUi;
     this.uiHeader.menuIndex$.next(MENU_BAR_OPTIONS.OPTIONS);
+    this.uiStats.reset();
     this.uiService.renderAll();
 
     changeConfig$.subscribe((configChanges) => {
@@ -179,7 +202,7 @@ export class CliController {
       if (
         configChanges.targets ||
         configChanges.folderRoot ||
-        configChanges.excludeHiddenDirectories ||
+        Object.keys(configChanges).includes('includeSensitiveResults') ||
         configChanges.exclude
       ) {
         this.scan();
@@ -201,6 +224,7 @@ export class CliController {
       optionsUi.clear();
       optionsUi.setVisible(false);
       this.uiHeader.menuIndex$.next(MENU_BAR_OPTIONS.HELP);
+      this.uiStats.reset();
       this.uiService.renderAll();
       helpUi.render();
       helpUi.goToOptions$.subscribe(() => {
@@ -210,6 +234,7 @@ export class CliController {
         optionsUi.clear();
         optionsUi.setVisible(true);
         this.uiHeader.menuIndex$.next(MENU_BAR_OPTIONS.OPTIONS);
+        this.uiStats.reset();
         this.uiService.renderAll();
       });
     });
@@ -221,12 +246,13 @@ export class CliController {
       this.uiResults.clear();
       this.uiResults.setVisible(true);
       this.uiHeader.menuIndex$.next(MENU_BAR_OPTIONS.DELETE);
+      this.uiStats.reset();
       this.uiService.renderAll();
     });
   }
 
-  private openResultsDetails(folder: CliScanFoundFolder): void {
-    const detailsUi = new ResultDetailsUi(folder, this.config);
+  private openResultsDetails(result: CliScanFoundTarget): void {
+    const detailsUi = new ResultDetailsUi(result, this.config);
     this.uiResults.clear();
     this.uiResults.setVisible(false);
 
@@ -234,6 +260,7 @@ export class CliController {
     this.activeComponent = detailsUi;
     // detailsUi.render();
     this.uiHeader.menuIndex$.next(MENU_BAR_OPTIONS.INFO);
+    this.uiStats.reset();
     this.uiService.renderAll();
 
     detailsUi.openFolder$.subscribe((path) => openExplorer(path));
@@ -244,12 +271,97 @@ export class CliController {
       this.uiResults.clear();
       this.uiResults.setVisible(true);
       this.uiHeader.menuIndex$.next(MENU_BAR_OPTIONS.DELETE);
+      this.uiStats.reset();
       this.uiService.renderAll();
     });
   }
 
+  private loadConfigFile(): void {
+    const configPathArg = process.argv.indexOf('--config');
+    const customConfigPath =
+      configPathArg !== -1 ? process.argv[configPathArg + 1] : undefined;
+
+    const result = this.configService.loadConfig(customConfigPath);
+
+    if (result.error) {
+      const isDefaultLocationNotFound =
+        !customConfigPath && result.error === undefined;
+
+      if (isDefaultLocationNotFound) {
+        this.logger.info(`No config file found at ${result.configPath}`);
+      } else {
+        this.logger.error(`Configuration error: ${result.error}`);
+        console.log(
+          `${pc.red(pc.bold('Configuration Error'))} (${pc.yellow(result.configPath)})`,
+        );
+        console.log(pc.red(`${result.error}\n`));
+        console.log(
+          pc.gray(
+            'Please fix the configuration file and try again.\n' +
+              'For configuration reference, see: https://github.com/manascb1344/uvkill',
+          ),
+        );
+        this.exitWithError();
+      }
+    }
+
+    if (!result.config) {
+      return;
+    }
+
+    this.logger.info(`Loaded config from ${result.configPath}`);
+
+    if (result.config.rootDir !== undefined) {
+      this.config.folderRoot = result.config.rootDir;
+    }
+
+    if (result.config.exclude !== undefined) {
+      this.config.exclude = [
+        ...new Set([...this.config.exclude, ...result.config.exclude]),
+      ];
+    }
+    if (result.config.sortBy !== undefined) {
+      this.config.sortBy = result.config.sortBy;
+    }
+
+    if (result.config.sizeUnit !== undefined) {
+      this.config.sizeUnit = result.config.sizeUnit;
+    }
+    if (result.config.includeSensitiveResults !== undefined) {
+      this.config.includeSensitiveResults =
+        result.config.includeSensitiveResults;
+    }
+    if (result.config.dryRun !== undefined) {
+      this.config.dryRun = result.config.dryRun;
+    }
+
+    const userProfiles = this.configService.getUserDefinedProfiles(
+      result.config,
+    );
+
+    const profileCount = Object.keys(userProfiles).length;
+
+    if (profileCount > 0) {
+      this.profilesService.setUserDefinedProfiles(userProfiles);
+      this.logger.info(`Loaded ${profileCount} custom profile(s) from config`);
+    }
+
+    if (result.config.defaultProfiles !== undefined) {
+      // Store default profiles from config to be used later if no CLI profiles are specified
+      this.config.profiles = result.config.defaultProfiles;
+      this.logger.info(
+        `Default profiles set from config: ${result.config.defaultProfiles.join(', ')}`,
+      );
+    }
+  }
+
   private parseArguments(): void {
     const options = this.consoleService.getParameters(process.argv);
+    const unknownOptions = options.getUnknownOptions();
+    if (unknownOptions.length > 0) {
+      this.invalidOptions(unknownOptions);
+    }
+
     if (options.isTrue('help')) {
       this.showHelp();
       this.exitGracefully();
@@ -259,10 +371,8 @@ export class CliController {
       this.exitGracefully();
     }
 
-    if (options.isTrue('profiles') && options.isTrue('target-folder')) {
-      console.log(
-        'Cannot use both --profiles and --target-folder options together.',
-      );
+    if (options.isTrue('profiles') && options.isTrue('targets')) {
+      console.log('Cannot use both --profiles and --targets options together.');
       this.exitGracefully();
     }
 
@@ -270,22 +380,60 @@ export class CliController {
       options.isTrue('profiles') &&
       options.getStrings('profiles').length === 0
     ) {
-      // TODO check user defined
-      const defaultProfile = DEFAULT_PROFILE;
       console.log(pc.bold(pc.bgYellow(pc.black(' Available profiles '))));
       console.log(
         `Remember: ${pc.bold(pc.yellow('context matters'))}. What's safe to remove in one project or ecosystem could be important in another.\n`,
       );
-      console.log(
-        this.profilesService.getAvailableProfilesToPrint(defaultProfile),
+
+      const defaultProfiles =
+        this.config.profiles.length > 0
+          ? this.config.profiles
+          : [DEFAULT_PROFILE];
+
+      const userProfiles = this.profilesService.getProfiles('user');
+      const baseProfiles = this.profilesService.getProfiles('base');
+
+      let profilesToPrint = '';
+
+      if (Object.keys(userProfiles).length > 0) {
+        profilesToPrint += Object.entries(userProfiles).reduce(
+          (acc, [name, profile]) => {
+            const isDefault = defaultProfiles.includes(name);
+            const entry =
+              ` ${pc.green(name)}${isDefault ? pc.italic(pc.magenta(' (default)')) : ''} ${pc.cyan('(user-defined)')} - ${profile.description}\n` +
+              pc.gray(
+                ` ${targetNames(profile.targets).join(pc.italic(','))}\n\n`,
+              );
+            return acc + entry;
+          },
+          '',
+        );
+      }
+
+      profilesToPrint += Object.entries(baseProfiles).reduce(
+        (acc, [name, profile]) => {
+          const isDefault = defaultProfiles.includes(name);
+          const entry =
+            ` ${pc.green(name)}${isDefault ? pc.italic(pc.magenta(' (default)')) : ''} - ${profile.description}\n` +
+            pc.gray(
+              ` ${targetNames(profile.targets).join(pc.italic(','))}\n\n`,
+            );
+          return acc + entry;
+        },
+        '',
       );
+
+      console.log(profilesToPrint);
       this.exitGracefully();
     }
 
     if (options.isTrue('delete-all')) {
-      if (!options.isTrue('target-folder') || options.isTrue('profiles')) {
+      if (!options.isTrue('targets') || options.isTrue('profiles')) {
         // TODO mejorar mensaje e incluir tip buscar lista targets de un profile.
-        console.log('--delete-all only can be used with --target-folder.');
+        console.log('--delete-all only can be used with --targets.');
+        console.log(
+          'To use profiles, run uvkill without --delete-all and pick the results.',
+        );
         this.exitWithError();
       }
       this.config.deleteAll = true;
@@ -301,20 +449,23 @@ export class CliController {
     const exclude = options.getString('exclude');
 
     if (exclude !== undefined && exclude !== '') {
-      console.log('EXCLUDE', exclude);
       const userExcludeList = this.consoleService
         .splitData(this.consoleService.replaceString(exclude, '"', ''), ',')
         .map((path) => path.trim())
-        .filter(Boolean)
-        .map(path.normalize);
+        .filter(Boolean);
 
       // Add custom filters to the default exclude list.
       this.config.exclude = [...this.config.exclude, ...userExcludeList];
     }
 
-    this.config.folderRoot = options.isTrue('directory')
-      ? options.getString('directory')
-      : process.cwd();
+    // Set folder root: CLI --directory takes precedence, then config rootDir, then process.cwd()
+    if (options.isTrue('directory')) {
+      this.config.folderRoot = options.getString('directory');
+    } else if (!this.config.folderRoot) {
+      // Only use process.cwd() if folderRoot wasn't set by config
+      this.config.folderRoot = process.cwd();
+    }
+
     if (options.isTrue('full-scan')) {
       this.config.folderRoot = homedir();
     }
@@ -330,20 +481,24 @@ export class CliController {
         return;
       }
     }
-    if (options.isTrue('no-check-updates')) {
-      this.config.checkUpdates = false;
-    }
 
-    if (!options.isTrue('target-folder')) {
+    if (!options.isTrue('targets')) {
       if (!options.isTrue('profiles')) {
-        this.logger.info(`Using default profile targets (${DEFAULT_PROFILE})`);
-        this.config.targets = this.profilesService.getTargetsFromProfiles([
-          DEFAULT_PROFILE,
-        ]);
+        // Use defaultProfiles from config if available, otherwise use DEFAULT_PROFILE
+        const profilesToUse =
+          this.config.profiles.length > 0
+            ? this.config.profiles
+            : [DEFAULT_PROFILE];
+
+        this.logger.info(
+          `Using default profile targets (${profilesToUse.join(', ')})`,
+        );
+        this.config.targets =
+          this.profilesService.getTargetsFromProfiles(profilesToUse);
       } else {
         const selectedProfiles = options.getStrings('profiles');
         const badProfiles =
-          this.profilesService.getBadProfiles(selectedProfiles);
+          this.profilesService.getInvalidProfileNames(selectedProfiles);
 
         if (badProfiles.length > 0) {
           this.logger.warn(
@@ -363,18 +518,23 @@ export class CliController {
         const targets =
           this.profilesService.getTargetsFromProfiles(selectedProfiles);
         this.logger.info(
-          `Using profiles ${selectedProfiles.join(', ')} | With targets ${targets.join(', ')}`,
+          `Using profiles ${selectedProfiles.join(', ')} | With targets ${targetNames(targets).join(', ')}`,
         );
         this.config.profiles = selectedProfiles;
         this.config.targets = targets;
       }
     }
 
-    if (options.isTrue('target-folder')) {
-      this.config.targets = options.getString('target-folder').split(',');
+    if (options.isTrue('targets')) {
+      this.config.targets = options.getString('targets').split(',');
+      this.config.profiles = [];
     }
-    if (options.isTrue('exclude-hidden-directories')) {
-      this.config.excludeHiddenDirectories = true;
+    if (options.isTrue('include-sensitive')) {
+      this.config.includeSensitiveResults = true;
+    }
+
+    if (options.isTrue('disable-default-ignore')) {
+      this.config.disableDefaultIgnore = true;
     }
 
     if (options.isTrue('dry-run')) {
@@ -393,8 +553,40 @@ export class CliController {
       this.config.jsonSimple = true;
     }
 
+    if (options.isTrue('disable-size')) {
+      this.config.disableSize = true;
+    }
+
+    if (options.isTrue('disable-age')) {
+      this.config.disableAge = true;
+    }
+
+    if (options.isTrue('disable-stats')) {
+      this.config.disableSize = true;
+      this.config.disableAge = true;
+    }
+
+    if (options.isTrue('older-than')) {
+      const olderThan = options.getString('older-than');
+      if (!/^\d+$/.test(olderThan) || Number(olderThan) <= 0) {
+        this.printError(ERROR_MSG.INVALID_OLDER_THAN);
+        this.exitWithError();
+      }
+      this.config.olderThan = Number(olderThan);
+    }
+
+    if (this.config.olderThan > 0 && this.config.disableAge) {
+      this.printError(ERROR_MSG.CANT_USE_OLDER_THAN_WITHOUT_AGE);
+      this.exitWithError();
+    }
+
     if (this.config.jsonStream && this.config.jsonSimple) {
-      this.logger.error(ERROR_MSG.CANT_USE_BOTH_JSON_OPTIONS);
+      this.printError(ERROR_MSG.CANT_USE_BOTH_JSON_OPTIONS);
+      this.exitWithError();
+    }
+
+    if (this.config.deleteAll && this.isJsonOutput() && !this.config.yes) {
+      this.printError(ERROR_MSG.DELETE_ALL_NEEDS_YES);
       this.exitWithError();
     }
 
@@ -419,8 +611,14 @@ export class CliController {
   }
 
   private invalidSortParam(): void {
-    this.uiService.print(INFO_MSGS.NO_VALID_SORT_NAME);
-    this.logger.error(INFO_MSGS.NO_VALID_SORT_NAME);
+    this.printError(INFO_MSGS.NO_VALID_SORT_NAME);
+    this.exitWithError();
+  }
+
+  private invalidOptions(unknownOptions: string[]): void {
+    this.printError(
+      `${ERROR_MSG.UNKNOWN_OPTIONS} ${unknownOptions.join(', ')}\n${ERROR_MSG.SEE_HELP}`,
+    );
     this.exitWithError();
   }
 
@@ -429,7 +627,7 @@ export class CliController {
   }
 
   private showProgramVersion(): void {
-    this.uiService.print('v' + this.getVersion());
+    this.uiService.print('v' + this.getVersion() + '\n');
   }
 
   private isValidColor(color: string): boolean {
@@ -437,7 +635,7 @@ export class CliController {
   }
 
   private isValidSortParam(sortName: string): boolean {
-    return Object.keys(FOLDER_SORT).includes(sortName);
+    return Object.keys(RESULT_SORT).includes(sortName);
   }
 
   private isValidSizeUnit(sizeUnit: string): boolean {
@@ -445,8 +643,7 @@ export class CliController {
   }
 
   private invalidSizeUnitParam(): void {
-    this.uiService.print(INFO_MSGS.NO_VALID_SIZE_UNIT);
-    this.logger.error(INFO_MSGS.NO_VALID_SIZE_UNIT);
+    this.printError(INFO_MSGS.NO_VALID_SIZE_UNIT);
     this.exitWithError();
   }
 
@@ -458,6 +655,7 @@ export class CliController {
   }
 
   private prepareScreen(): void {
+    this.isScreenPrepared = true;
     this.uiService.setRawMode();
     // this.uiService.prepareUi();
     this.uiService.setCursorVisible(false);
@@ -472,58 +670,26 @@ export class CliController {
 
   private checkScreenRequirements(): void {
     if (this.isTerminalTooSmall()) {
-      this.uiService.print(INFO_MSGS.MIN_CLI_CLOMUNS);
-      this.logger.error(INFO_MSGS.MIN_CLI_CLOMUNS);
-      this.exitWithError();
-    }
-    if (!this.stdout.isTTY) {
-      this.uiService.print(INFO_MSGS.NO_TTY);
-      this.logger.error(INFO_MSGS.NO_TTY);
+      this.printError(INFO_MSGS.MIN_CLI_CLOMUNS);
       this.exitWithError();
     }
   }
 
   private checkFileRequirements(): void {
-    const result = this.npkill.isValidRootFolder(this.config.folderRoot);
+    const result = this.npkill.validateRoot(this.config.folderRoot);
     if (!result.isValid) {
       const errorMessage =
         result.invalidReason || 'Root folder is not valid. Unknown reason';
-      this.uiService.print(errorMessage);
-      this.logger.error(errorMessage);
+      this.printError(errorMessage);
       this.exitWithError();
     }
-  }
-
-  private checkVersion(): void {
-    this.logger.info('Checking updates...');
-    this.updateService
-      .isUpdated(this.getVersion())
-      .then((isUpdated: boolean) => {
-        if (!isUpdated) {
-          this.showUpdateMessage();
-          this.logger.info('New version found!');
-        } else {
-          this.logger.info('Npkill is update');
-        }
-        return isUpdated;
-      })
-      .catch((err: Error) => {
-        const errorMessage =
-          ERROR_MSG.CANT_GET_REMOTE_VERSION + ': ' + err.message;
-        this.newError(errorMessage);
-      });
-  }
-
-  private showUpdateMessage(): void {
-    const message = pc.magenta(INFO_MSGS.NEW_UPDATE_FOUND);
-    this.uiService.printAt(message, UI_POSITIONS.NEW_UPDATE_FOUND);
   }
 
   private isTerminalTooSmall(): boolean {
     return this.stdout.columns <= MIN_CLI_COLUMNS_SIZE;
   }
 
-  private printFoldersSection(): void {
+  private printResultsSection(): void {
     this.uiResults.render();
   }
 
@@ -532,7 +698,7 @@ export class CliController {
       if (key['name'] !== '') {
         this.keyPress(key);
       } else {
-        throw new Error('Invalid key: ' + JSON.stringify(key));
+        this.logger.error('Invalid key: ' + JSON.stringify(key));
       }
     });
 
@@ -541,13 +707,13 @@ export class CliController {
       this.uiService.renderAll();
     });
 
-    process.on('uncaughtException', (error: Error) => {
-      this.newError(error.message);
-    });
+    process.on('uncaughtException', (error: Error) =>
+      this.exitWithFatalError(error),
+    );
 
-    process.on('unhandledRejection', (error: Error) => {
-      this.newError(error.stack ?? error.message);
-    });
+    process.on('unhandledRejection', (error: Error) =>
+      this.exitWithFatalError(error),
+    );
   }
 
   private keyPress(key: IKeyPress): void {
@@ -568,10 +734,8 @@ export class CliController {
   private scan(): void {
     this.initializeScan();
 
-    const shouldOutputInJson = this.config.jsonSimple || this.config.jsonStream;
-
-    if (shouldOutputInJson) {
-      this.scanInJson();
+    if (this.isJsonOutput() || this.isTextOutput()) {
+      this.scanWithoutUi();
     } else {
       this.scanInUiMode();
     }
@@ -583,90 +747,198 @@ export class CliController {
     this.resultsService.setSizeUnit(this.config.sizeUnit);
   }
 
-  private scanInJson(): void {
-    const isStreamMode = this.config.jsonStream;
-    this.jsonOutputService.initializeSession(isStreamMode);
+  private scanWithoutUi(): void {
+    if (this.isJsonOutput()) {
+      this.jsonOutputService.initializeSession(
+        this.config.jsonStream,
+        !this.config.disableSize,
+      );
+    } else {
+      this.textOutputService.initializeSession({
+        sizeUnit: this.config.sizeUnit,
+        measuresSize: !this.config.disableSize,
+        dryRun: this.config.dryRun,
+      });
+    }
 
-    this.scanService
+    this.scanSubscription = this.scanService
       .scan(this.config)
       .pipe(
-        mergeMap((nodeFolder) =>
-          this.scanService.calculateFolderStats(nodeFolder, {
-            getModificationTimeForSensitiveResults: true,
-          }),
+        mergeMap(
+          (result) =>
+            this.scanService.calculateResultStats(result, {
+              disableSize: this.config.disableSize,
+              disableAge: this.config.disableAge,
+              getModificationTimeForSensitiveResults: true,
+            }),
+          10, // Limit to 10 concurrent stat calculations at a time
         ),
-        tap((folder) => this.jsonOutputService.processResult(folder)),
+        filter((result) => this.passesAgeFilter(result)),
+        mergeMap((result) => this.outputResultWithoutUi(result), 10),
       )
       .subscribe({
-        error: (error) => this.jsonOutputService.writeError(error),
+        error: (error) => {
+          this.getNoUiOutput().writeError(error);
+          void this.exitAfterNoUiOutput(1);
+        },
         complete: () => {
-          this.jsonOutputService.completeScan();
-          this.exitGracefully();
+          this.getNoUiOutput().completeScan();
+          void this.exitAfterNoUiOutput(this.failedDeletions > 0 ? 1 : 0);
         },
       });
   }
 
+  private async outputResultWithoutUi(
+    result: CliScanFoundTarget,
+  ): Promise<void> {
+    const deletion = this.config.deleteAll
+      ? await this.deleteWithoutUi(result)
+      : undefined;
+    this.getNoUiOutput().processResult(result, deletion);
+  }
+
+  private async deleteWithoutUi(
+    result: CliScanFoundTarget,
+  ): Promise<DeleteResult> {
+    const deletion = isSafeToDelete(result.path, this.config.targets)
+      ? await firstValueFrom(
+          this.npkill.delete$(result.path, { dryRun: this.config.dryRun }),
+        )
+      : {
+          path: result.path,
+          success: false,
+          error: { message: `Target not safe to delete: ${result.path}` },
+        };
+
+    if (!deletion.success) {
+      this.failedDeletions++;
+    }
+    return deletion;
+  }
+
+  private isJsonOutput(): boolean {
+    return this.config.jsonSimple || this.config.jsonStream;
+  }
+
+  /** `--delete-all -y` without JSON: delete everything and print plain text. */
+  private isTextOutput(): boolean {
+    return this.config.deleteAll && this.config.yes && !this.isJsonOutput();
+  }
+
+  private getNoUiOutput(): NoUiOutput {
+    return this.isJsonOutput()
+      ? this.jsonOutputService
+      : this.textOutputService;
+  }
+
+  private scanSubscription: Subscription | null = null;
+
   private scanInUiMode(): void {
+    if (this.scanSubscription) {
+      this.scanSubscription.unsubscribe();
+    }
+
     this.uiStatus.reset();
     this.uiStatus.start();
+    this.uiResults.startSearch();
     this.searchStart = Date.now();
 
-    this.scanService
+    const scan$ = this.scanService
       .scan(this.config)
+      .pipe(tap((result) => this.processResultForUi(result)));
+
+    this.scanSubscription = scan$
       .pipe(
-        tap((nodeFolder) => this.processNodeFolderForUi(nodeFolder)),
-        mergeMap((nodeFolder) =>
-          this.scanService.calculateFolderStats(nodeFolder),
+        mergeMap(
+          (result) =>
+            this.scanService.calculateResultStats(result, {
+              disableSize: this.config.disableSize,
+              disableAge: this.config.disableAge,
+            }),
+          10, // Limit to 10 concurrent stat calculations at a time
         ),
-        tap((folder) => this.processFolderStatsForUi(folder)),
+        tap((result) => this.processResultStatsForUi(result)),
       )
       .subscribe({
-        next: () => this.printFoldersSection(),
-        error: (error) => this.newError(error),
+        next: () => this.printResultsSection(),
+        error: (error: Error) => this.exitWithScanError(error),
         complete: () => this.completeSearch(),
       });
   }
 
-  private setupJsonModeSignalHandlers(): void {
+  private setupNoUiSignalHandlers(): void {
     const gracefulShutdown = () => {
-      this.jsonOutputService.handleShutdown();
-      this.exitGracefully();
+      if (this.scanSubscription?.closed) {
+        return;
+      }
+      this.scanSubscription?.unsubscribe();
+      this.getNoUiOutput().handleShutdown();
+      void this.exitAfterNoUiOutput(0);
     };
 
     process.on('SIGINT', gracefulShutdown);
     process.on('SIGTERM', gracefulShutdown);
   }
 
-  private processNodeFolderForUi(nodeFolder: CliScanFoundFolder): void {
+  private processResultForUi(result: CliScanFoundTarget): void {
     this.searchStatus.newResult();
-    this.resultsService.addResult(nodeFolder);
 
-    if (this.config.sortBy === 'path') {
-      this.resultsService.sortResults(this.config.sortBy);
-      this.uiResults.clear();
+    // The age is not known yet, so wait for the stats before showing it.
+    if (this.isFilteringByAge()) {
+      return;
+    }
+
+    this.addResultToUi(result);
+
+    if (this.config.disableSize && this.config.deleteAll) {
+      this.deleteResult(result);
     }
 
     this.uiResults.render();
   }
 
-  private processFolderStatsForUi(folder: CliScanFoundFolder): void {
+  private processResultStatsForUi(result: CliScanFoundTarget): void {
     this.searchStatus.completeStatCalculation();
-    this.finishFolderStats();
 
-    if (this.config.deleteAll) {
-      this.deleteFolder(folder);
+    const passesAgeFilter = this.passesAgeFilter(result);
+    if (this.isFilteringByAge() && passesAgeFilter) {
+      this.addResultToUi(result);
+    }
+
+    this.finishResultStats();
+
+    if (this.config.deleteAll && passesAgeFilter) {
+      this.deleteResult(result);
     }
   }
 
-  private finishFolderStats(): void {
+  private addResultToUi(result: CliScanFoundTarget): void {
+    this.resultsService.addResult(result);
+
+    if (this.config.sortBy === 'path') {
+      this.resultsService.sortResults(this.config.sortBy);
+    }
+  }
+
+  private isFilteringByAge(): boolean {
+    return this.config.olderThan > 0;
+  }
+
+  private passesAgeFilter(result: CliScanFoundTarget): boolean {
+    return (
+      !this.isFilteringByAge() ||
+      isOlderThan(result.modificationTime, this.config.olderThan)
+    );
+  }
+
+  private finishResultStats(): void {
     const needSort =
-      this.config.sortBy === 'size' || this.config.sortBy === 'last-mod';
+      this.config.sortBy === 'size' || this.config.sortBy === 'age';
     if (needSort) {
       this.resultsService.sortResults(this.config.sortBy);
-      this.uiResults.clear();
     }
     this.uiStats.render();
-    this.printFoldersSection();
+    this.printResultsSection();
   }
 
   private completeSearch(): void {
@@ -681,6 +953,15 @@ export class CliController {
 
   private isQuitKey(ctrl: boolean, name: string): boolean {
     return ctrl && name === 'c';
+  }
+
+  private async exitAfterNoUiOutput(exitCode: number): Promise<void> {
+    await this.getNoUiOutput().flush();
+    if (exitCode === 0) {
+      this.exitGracefully();
+    } else {
+      this.exitWithError();
+    }
   }
 
   private exitWithError(): void {
@@ -699,11 +980,14 @@ export class CliController {
     process.exit(0);
   }
 
-  private quit(): void {
+  private async quit(): Promise<void> {
     this.uiService.setRawMode(false);
     this.uiService.clear();
+    this.uiService.setFreezeAll(true);
     this.uiService.setCursorVisible(true);
-    this.printExitMessage();
+    this.scanSubscription?.unsubscribe();
+
+    await this.printExitMessage();
     this.logger.info('Thank for using uvkill. Bye!');
     const logPath = this.logger.getSuggestLogFilePath();
     this.logger.saveToFile(logPath);
@@ -711,48 +995,84 @@ export class CliController {
     process.exit(0);
   }
 
+  private exitWithFatalError(error: Error): void {
+    this.logger.error(error.stack ?? error.message);
+    this.resetConsoleState();
+    this.uiService.print(`${ERROR_MSG.UNEXPECTED_ERROR} ${error.message}\n`);
+    this.exitWithError();
+  }
+
+  private exitWithScanError(error: Error): void {
+    this.resetConsoleState();
+    this.uiService.clear();
+    this.printError(error.message);
+    this.exitWithError();
+  }
+
   private resetConsoleState(): void {
+    if (!this.isScreenPrepared) {
+      return;
+    }
+
+    this.isScreenPrepared = false;
     this.uiService.print('\n');
     this.uiService.setRawMode(false);
     this.uiService.setCursorVisible(true);
   }
 
-  private printExitMessage(): void {
-    const { spaceReleased } = this.resultsService.getStats();
-    new GeneralUi().printExitMessage({ spaceReleased });
+  private printError(message: string): void {
+    this.uiService.print(message + '\n');
+    this.logger.error(message);
   }
 
-  private deleteFolder(folder: CliScanFoundFolder): void {
-    if (folder.status === 'deleted' || folder.status === 'deleting') {
+  private async printExitMessage(): Promise<void> {
+    const stats = this.resultsService.getStats();
+    await new GeneralUi().printExitMessage({ stats });
+  }
+
+  private deleteResult(result: CliScanFoundTarget): void {
+    if (result.status === 'deleted' || result.status === 'deleting') {
       return;
     }
 
-    if (!isSafeToDelete(folder.path, this.config.targets)) {
-      this.newError(`Folder not safe to delete: ${String(folder.path)}`);
+    if (!isSafeToDelete(result.path, this.config.targets)) {
+      this.newError(`Target not safe to delete: ${String(result.path)}`);
       return;
     }
 
-    folder.status = 'deleting';
+    result.status = 'deleting';
     this.searchStatus.pendingDeletions++;
     this.uiStatus.render();
-    this.printFoldersSection();
+    this.printResultsSection();
+
+    const deletion$ = this.npkill.delete$(String(result.path), {
+      dryRun: this.config.dryRun,
+    });
+    const simulatedDeletionMs = Math.floor(Math.random() * 4000 + 200);
 
     firstValueFrom(
-      this.npkill.delete$(String(folder.path), { dryRun: this.config.dryRun }),
+      this.config.dryRun
+        ? deletion$.pipe(delay(simulatedDeletionMs))
+        : deletion$,
     )
-      .then(() => {
-        folder.status = 'deleted';
+      .then((deletion) => {
+        if (!deletion.success) {
+          throw new Error(
+            deletion.error?.message ?? `Could not delete ${result.path}`,
+          );
+        }
+        result.status = 'deleted';
         this.searchStatus.pendingDeletions--;
         this.uiStats.render();
         this.uiStatus.render();
-        this.printFoldersSection();
-        return folder;
+        this.printResultsSection();
+        return result;
       })
       .catch((e) => {
-        folder.status = 'error-deleting';
+        result.status = 'error-deleting';
         this.searchStatus.pendingDeletions--;
         this.uiStatus.render();
-        this.printFoldersSection();
+        this.printResultsSection();
         this.newError(e.message);
       });
   }
